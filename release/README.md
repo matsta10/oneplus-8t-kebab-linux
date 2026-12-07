@@ -26,7 +26,7 @@ File names carry the build label (`7.2.0-kebab-v8.1`); the kernel release (`unam
 | `kebab-bootstrap-v8.tar.gz` | listed in `SHA256SUMS` | `bootstrap.sh`, `update.sh`, `firstboot/` and the bash dashboard, under `kebab/` |
 | `SHA256SUMS` | | sha256 of the four files above |
 
-The kernel and device tree are the ones running on the test phone, whose boot image (sha256 `16a49cc5…`) was built the same way. The released images differ only in the ramdisk: it now includes `umount`, blanks Armbian's `abl_boot_partition_label` before the system starts, binds exactly one USB controller in its fallback mode, tells a failed mount apart from a missing `/sbin/init`, and prints how to reach the phone in that mode. The ramdisk changes have not been booted on hardware yet.
+The kernel and device tree are the ones running on the test phone, whose boot image (sha256 `16a49cc5…`) was built the same way. The released images differ only in the ramdisk: it now includes `umount`, blanks Armbian's `abl_boot_partition_label` before the system starts, binds exactly one USB controller in its fallback mode, tells a failed mount apart from a missing `/sbin/init`, and prints how to reach the phone in that mode. The v8 and v8.1 release images, with this ramdisk, were both RAM-booted on the test phone before release.
 
 The modules are the build that runs on the test phone, repacked without the `build` symlink that pointed into the build machine's source tree. The module files themselves are unchanged.
 

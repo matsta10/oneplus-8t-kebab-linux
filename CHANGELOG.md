@@ -23,7 +23,7 @@ Fixes from review of the same driver for Armbian:
 
 - The kernel release string is still `7.2.0-kebab-v8`, so the modules stay in `/usr/lib/modules/7.2.0-kebab-v8`. Only the MP2650 module changed; the kernel's module symbol table is the same as v8's, and so is the device tree.
 - Release files are named after the build: `kebab-boot-7.2.0-kebab-v8.1.img`, `kebab-boot-7.2.0-kebab-v8.1-nomodem.img` and `modules-7.2.0-kebab-v8.1.tgz`. `kebab-update` reads the kernel release from inside the modules tarball.
-- The boot images use the same ramdisk as the v8 release (with `umount`, the `armbianEnv.txt` step and the single USB controller bind). The kernel and device tree are the ones tested on the phone, but the phone itself still boots them with its older ramdisk, so this ramdisk has not been booted on hardware yet.
+- The boot images use the same ramdisk as the v8 release (with `umount`, the `armbianEnv.txt` step and the single USB controller bind). The v8.1 boot image, ramdisk included, was RAM-booted on the test phone before release: it boots, charges and keeps `abl_boot_partition_label` blank.
 - `kernel/patches/0005` stops the detach poll with `disable_delayed_work_sync()` at port stop, so a late callback cannot queue it again. The released v8.1 kernel was built just before that one-line change and still uses `cancel_delayed_work_sync()` there.
 
 ### Updating from v8

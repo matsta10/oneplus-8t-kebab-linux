@@ -29,7 +29,7 @@ The tested phone reports project 19805 and runs OxygenOS 14 firmware. The boot i
 
 ## What does not work, or is untested
 
-- The full install (`install.sh`, the bootstrap, `kebab-update`) has not yet been run end to end on a wiped phone. The kernel, boot image and services are what runs on the test phone, and `install.sh --dry-run` works against the real downloads, but the sequence as a whole is untested. The released boot images also carry a slightly newer ramdisk than the one on the test phone (it blanks Armbian's boot-slot setting and has `umount`); that ramdisk has not been booted on hardware yet.
+- The full install (`install.sh`, the bootstrap, `kebab-update`) has not yet been run end to end on a wiped phone. The kernel, boot image and services are what runs on the test phone, and `install.sh --dry-run` works against the real downloads, but the sequence as a whole is untested.
 - Calls, SMS and mobile data (see the modem doc for what is missing).
 - Cameras.
 - Audio has not been set up or tested.
