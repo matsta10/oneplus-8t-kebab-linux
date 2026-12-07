@@ -1,0 +1,255 @@
+diff -ru a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-06 01:29:44.538552617 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-06 01:47:46.874882201 +0000
+@@ -1816,6 +1816,11 @@
+     return 2 * T * (2 * d_state + rows + 1) * sizeof(float);
+ }
+ 
++// Adreno: types validated with the tuned m tile + ACC_SPLIT (f32acc quant shaders)
++static bool ggml_vk_qc_tuned_type(ggml_type t) {
++    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0;
++}
++
+ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
+ 
+     uint32_t lut_size = 0;
+@@ -2180,6 +2185,9 @@
+                             l_mmqid_wg_denoms, m_mmqid_wg_denoms, s_mmqid_wg_denoms;
+ 
+     uint32_t l_align, m_align, s_align;
++    // Adreno (sg64): m tile for q4_0 (incl. repack) / q8_0 only; q4_K etc. hang the a650 with it (device lost)
++    std::vector<uint32_t> qc_m_mmq, qc_m_mmqid;
++    std::array<uint32_t, 3> qc_m_den, qc_m_den_id;
+ 
+     // RDNA3.5 preferred wave32 here
+     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
+@@ -2318,6 +2326,30 @@
+         l_align = 128;
+         m_align =  64;
+         s_align =  32;
++        s_mmqid_wg_denoms = s_mmq_wg_denoms; m_mmqid_wg_denoms = m_mmq_wg_denoms; l_mmqid_wg_denoms = l_mmq_wg_denoms;
++        // Adreno tile knobs: GGML_VK_QC_{S,M}[_ID|_MM]="BS,BM,BN,BK,WM,WN,WMITER,TM,TN,TK,WARP" (mmq = quant/q4_0_rp, _ID = MUL_MAT_ID, _MM = f16/f32)
++        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
++            if (!device->coopmat_support && device->subgroup_size == 64) {
++                // a650 sweep (q4_0 repack, n=512, 750 MHz, f32acc): dense 110 -> 177 GFLOPS, MUL_MAT_ID 105 -> 172
++                qc_m_mmq = qc_m_mmqid = { 128, 128, 32, 32, 64, 32, 1, 4, 2, 1, 64 };
++                qc_m_den = qc_m_den_id = { 128, 32, 1 };
++            }
++            auto ov = [](const char * e, std::vector<uint32_t> & wt, std::array<uint32_t, 3> & den) {
++                const char * s = getenv(e);
++                if (!s) return;
++                std::vector<uint32_t> v;
++                char * p = (char *)s;
++                while (*p) { v.push_back((uint32_t)strtoul(p, &p, 10)); if (*p != ',') break; p++; }
++                if (v.size() != 11) { std::cerr << "ggml_vulkan: ignoring " << e << " (need 11 values)" << std::endl; return; }
++                wt = v; den = { v[1], v[2], 1 };
++            };
++            ov("GGML_VK_QC_S",    s_warptile_mmq,   s_mmq_wg_denoms);
++            ov("GGML_VK_QC_M",    qc_m_mmq,         qc_m_den);
++            ov("GGML_VK_QC_S_ID", s_warptile_mmqid, s_mmqid_wg_denoms);
++            ov("GGML_VK_QC_M_ID", qc_m_mmqid,       qc_m_den_id);
++            ov("GGML_VK_QC_S_MM", s_warptile,       s_wg_denoms);
++            ov("GGML_VK_QC_M_MM", m_warptile,       m_wg_denoms);
++        }
+ 
+         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
+             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
+@@ -2645,6 +2677,14 @@
+     auto const &ggml_vk_mul_mm_spec_quant = [&device](std::vector<uint32_t> spec, bool aligned, uint32_t type) {
+         spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED
+         spec.push_back(type);               // constantID=12: MmTypeA
++        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && !device->coopmat_support) {
++            // constantID=16: ACC_SPLIT (f32acc shaders keep f16 partial sums per BK tile); 13-15 keep their defaults.
++            // Opt-in (GGML_VK_QC_ACCSPLIT=1): dense +23% (177 -> 218 GFLOPS) and fine for Qwen3.5 (PPL 1.0551),
++            // but LFM2.5 PPL 12.21 -> 14.71 (f16 partials of its large activations lose too much)
++            static const char * e = getenv("GGML_VK_QC_ACCSPLIT");
++            spec.resize(17, 0u);
++            spec[16] = (e && e[0] == '1') ? 1u : 0u;
++        }
+         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
+             device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
+             spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0
+@@ -2763,6 +2803,13 @@
+         }
+         for (size_t i = 0; i < configs.size(); i++) {
+             if (configs[i].narrow_n_max != 0 || (i < 3 && enabled[i])) result.push_back(configs[i]);
++            // Adreno: swap in the tuned m tile (quant shader, q4_0/q8_0 only; spec + denoms come from it)
++            const auto & qc = is_id ? qc_m_mmqid : qc_m_mmq;
++            if (i == 1 && enabled[1] && !is_int && !qc.empty() && ggml_vk_qc_tuned_type(type) && configs[i].warptile.size() == qc.size() &&
++                configs[i].warptile[3] == qc[3]) {
++                result.back().warptile = qc;
++                result.back().wg_denoms = is_id ? qc_m_den_id : qc_m_den;
++            }
+         }
+         return result;
+     };
+@@ -3206,7 +3253,7 @@
+ #endif
+ 
+         std::vector<vk_tile_config> tc_id = {{s_warptile_id, s_wg_denoms, s_align}, {m_warptile_id, m_wg_denoms, m_align}, {l_warptile_id, l_wg_denoms, l_align}};
+-        std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmq_wg_denoms, s_align}, {m_warptile_mmqid, m_mmq_wg_denoms, m_align}, {l_warptile_mmqid, l_mmq_wg_denoms, l_align}};
++        std::vector<vk_tile_config> tc_mmqid = {{s_warptile_mmqid, s_mmqid_wg_denoms, s_align}, {m_warptile_mmqid, m_mmqid_wg_denoms, m_align}, {l_warptile_mmqid, l_mmqid_wg_denoms, l_align}};
+ 
+         if (device->fp16) {
+             // FP16 subgroup path - with dot2 runtime selection
+@@ -5851,8 +5898,9 @@
+                 break;
+             case VK_VENDOR_ID_QUALCOMM:
+                 device->mul_mat_l[i] = false;
+-                // f32acc m tile faults the a650 (00E41005); dense matmuls use f32acc unless GGML_VK_QCOM_F16ACC=1
+-                device->mul_mat_m[i] = getenv("GGML_VK_QCOM_F16ACC") && getenv("GGML_VK_QCOM_F16ACC")[0] == '1';
++                // q4_0/q8_0: tuned f32acc m tile (+ opt-in ACC_SPLIT). Other types keep the
++                // f32acc s tile (their f32acc / generic m tile faults the a650, 00E41005) unless GGML_VK_QCOM_F16ACC=1
++                device->mul_mat_m[i] = ggml_vk_qc_tuned_type((ggml_type)i) || (getenv("GGML_VK_QCOM_F16ACC") && getenv("GGML_VK_QCOM_F16ACC")[0] == '1');
+ 
+                 device->mul_mat_s[i] = !device->coopmat_support;
+                 device->mul_mat_id_l[i] = false;
+@@ -7219,10 +7267,11 @@
+     if (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_BF16) return false;
+     if (src1_type == GGML_TYPE_Q8_1) return false;
+     // Adreno: f16 accumulation over long K (LFM2 ffn_down k=7168) drifts dense prefill (PPL 12.3 -> 15.3 at ub256).
+-    // MUL_MAT_ID (k <= 2048 here) keeps f16acc: its f32acc m-tile variant faults the a650 (00E41005).
+-    static const char * qc_acc = getenv("GGML_VK_QCOM_F16ACC");  // "1" = f16acc everywhere, "0" = nowhere
++    // q4_0/q8_0 use f32acc everywhere: their tuned f32acc m tile is as fast as the old f16acc one.
++    static const char * qc_acc = getenv("GGML_VK_QCOM_F16ACC");  // "1" = f16acc everywhere
+     if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+-        if (qc_acc ? qc_acc[0] == '0' : !mul_mat_id) return false;
++        // other types keep the old split: dense f32acc, MUL_MAT_ID f16acc (their f32acc m tile faults the a650)
++        if (qc_acc ? qc_acc[0] == '0' : (ggml_vk_qc_tuned_type(src0_type) || !mul_mat_id)) return false;
+     }
+     const bool prec_allows_f16 = ggml_vk_prec_allows_f16acc(acc_prec);
+     if (src0_type == GGML_TYPE_F16) {
+diff -ru a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp	2026-12-06 01:29:44.569832056 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp	2026-12-06 01:47:46.881902999 +0000
+@@ -126,7 +126,8 @@
+ layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[];   } a_q5_k_p32;
+ #endif
+ 
+-layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
++// not readonly: Turnip (a650, no isam.v) scalarizes readonly vec4 SSBO loads; writable keeps them one ldib (hint store in main)
++layout (binding = 1) buffer B {B_TYPE data_b[];};
+ layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
+ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+ #ifndef MUL_MAT_ID
+@@ -227,6 +228,14 @@
+ #endif
+ 
+ #include "mul_mm_id_funcs.glsl"
++#ifdef MULMAT_QUANT
++uint rp_slab;  // repacked q4_0: expert (MUL_MAT_ID) / batch slab of A
++#endif
++#if defined(FLOAT16) && !defined(ACC_F16) && !defined(COOPMAT) && defined(MULMAT_QUANT)
++// Adreno (opt-in): f16 partial sums per BK tile, folded into the f32 accumulators after each tile
++#define MM_ACC_SPLIT
++layout(constant_id = 16) const bool ACC_SPLIT = false;
++#endif
+ #include "mul_mm_funcs.glsl"
+ 
+ #ifdef MULMAT_QUANT
+@@ -240,6 +249,9 @@
+         return;
+     }
+     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
++#ifdef MULMAT_QUANT
++    rp_slab = expert_idx;
++#endif
+     const uint row_begin = tile_idx * BN;
+     _ne1 = data_row_map[2 + 2 * tile_idx];
+     const uint ic = 0;
+@@ -344,6 +356,9 @@
+     const uint i03 = fastdiv(i13, p.broadcast3_mp, fastdiv_L(p.div_Ls1, 2));
+     const uint i02 = fastdiv(i12, p.broadcast2_mp, fastdiv_L(p.div_Ls1, 1));
+     const uint batch_idx_a = i03 * p.ne02 + i02;
++#ifdef MULMAT_QUANT
++    rp_slab = batch_idx_a;
++#endif
+ #endif
+ 
+ #ifdef MUL_MAT_ID
+@@ -401,7 +416,16 @@
+     [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
+         sums[i] = ACC_TYPEV2(0.0f, 0.0f);
+     }
++#ifdef MM_ACC_SPLIT
++    f16vec2 sums16[WMITER * TM * WNITER * TN/2];
++    [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
++        sums16[i] = f16vec2(0.0);
++    }
++#endif
+ #endif
++    if (p.M == 0xFFFFFFFFu) {  // never taken, see binding 1
++        data_b[0] = B_TYPE(0);
++    }
+ 
+     for (uint block = start_k; block < end_k; block += BK) {
+         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+@@ -472,6 +496,14 @@
+                         [[unroll]] for (uint cr = 0; cr < TM / 2; cr++) {
+                             // [WNITER][TN][WMITER][TM / 2] -> [wsic][cc][wsir][cr]
+                             const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
++#ifdef MM_ACC_SPLIT
++                            if (ACC_SPLIT) {
++                                const f16vec2 a0 = f16vec2(cache_a[wsir * TM + 2 * cr]);
++                                const f16vec2 a1 = f16vec2(cache_a[wsir * TM + 2 * cr + 1]);
++                                sums16[sums_idx] = fma(f16vec2(a0.y, a1.y), f16vec2(cache_b.y), sums16[sums_idx]);
++                                sums16[sums_idx] = fma(f16vec2(a0.x, a1.x), f16vec2(cache_b.x), sums16[sums_idx]);
++                            } else
++#endif
+                             sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2 * cr], cache_a[wsir * TM + 2 * cr + 1], cache_b, sums[sums_idx]);
+                         }
+                     }
+@@ -479,6 +511,14 @@
+             }
+ 
+         }
++#ifdef MM_ACC_SPLIT
++        if (ACC_SPLIT) {
++            [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
++                sums[i] += ACC_TYPEV2(sums16[i]);
++                sums16[i] = f16vec2(0.0);
++            }
++        }
++#endif
+ #endif
+ 
+         barrier();
+diff -ru a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl	2026-12-06 01:29:44.581551914 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl	2026-12-06 01:47:46.882390581 +0000
+@@ -369,16 +369,13 @@
+     if (MmTypeA == MM_TYPE_Q4_0_RP) {
+         // same 8 values as the q4_0 branch below, read from the per-expert repacked slab:
+         // u32 nibble words at [(kb*4+g)*M + m] (word g = elements 8g..8g+7), f16 scales at [(K/8)*M*2 + kb*M + m]
+-        const uint idx = pos_a + col * p.stride_a / 8 + row;
++        // block = absolute k of this BK tile, row = 8-element group in it; slab (expert / batch) set once in main()
+         const uint k_pair = row * 2;
+-        const uint s8 = p.stride_a / 8;
+-        const uint bs8 = p.batch_stride_a / 8;
+-        const uint slab = idx / bs8;
+-        const uint k8 = (idx - slab * bs8) % s8;
++        const uint k8 = block / 8 + row;
+         const uint kb = k8 / 4;
+         const uint iqs = k8 & 3;
+         const uint m = min(idx_m, p.M - 1);  // ponytail: clamp, rows >= M are never stored to dst
+-        const uint b16 = slab * bs8 * 9 / 4;  // 18 B per 32 elements = 9 halves per 32 = bs8*9/4 halves per slab
++        const uint b16 = rp_slab * (p.batch_stride_a / 8) * 9 / 4;  // 18 B per 32 elements = 9 halves per 32 = bs8*9/4 halves per slab
+         const uint b32 = b16 / 2;
+         const float d = float(a_rp16.data[b16 + (p.K / 8) * p.M * 2 + kb * p.M + m]);
+         const uint sh = (iqs & 1) * 16;
+diff -ru a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp	2026-12-06 01:29:44.603036213 +0000
++++ b/tests/test-backend-ops.cpp	2026-12-06 01:47:46.890881946 +0000
+@@ -15973,6 +15973,12 @@
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // Adreno prefill shapes (Qwen3.5-9B, LFM2.5): q4_0 x f32, n=512
++    for (auto mk : std::vector<std::array<int, 2>>{{4096, 4096}, {12288, 4096}, {4096, 12288}, {2048, 2048}, {2048, 7168}, {4096, 512}, {4096, 1024}}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, mk[0], 512, mk[1], {1, 1}, {1, 1}));
++    }
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 4, false, 1792, 512, 2048));
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));

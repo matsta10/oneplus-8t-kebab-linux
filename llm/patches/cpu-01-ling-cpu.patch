@@ -1,0 +1,83 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d960e94..b1e2c0c 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11344,6 +11344,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const ggml_tensor * src_n_rep = dst->src[9];
+     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
+     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
++    // op param 3: write the new state into src_state (K == 1, no replay); set by build_recurrent_attn
++    const bool    inplace = ggml_get_op_params_i32(dst, 3) != 0 && K == 1 && !src_pk;
+ 
+     const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+     const int ith = params->ith;
+@@ -11383,14 +11385,19 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+ 
+         // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
+         // For K>1, work in scratch and copy out per-token when the slot is in range.
+-        float * s_out = (K > 1 || keep)
++        // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
++        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
++
++        // inplace: the caller made src_state the state cell itself, so update it there (no copy in, no CPY out)
++        float * s_out = inplace ? (float *) s_in
++            : (K > 1 || keep)
+             ? state_work
+             : state_out_base + (iv3 * H + iv1) * S_v * S_v;
+ 
+         // copy input state into the working buffer and operate in-place
+-        // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
+-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
++        if (s_out != s_in) {
++            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
++        }
+ 
+         if (src_pk) {
+             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 4ea6fb7..11ee40f 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -1,6 +1,8 @@
+ #include "models.h"
+ 
+ #include "llama-impl.h"
++#include "ggml-backend.h"
++#include <cstdlib>
+ #include "llama-memory-recurrent.h"
+ 
+ llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
+@@ -310,10 +312,31 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+     cb(output, "attn_output", il);
+     cb(new_state, "new_state", il);
+ 
++    // CPU-only process and s is exactly the cell the CPY would write: let the op update the state in place
++    // ponytail: the CPU kernel is the only one that reads op param 3, so any GPU device disables this
++    static const bool cpu_only = [] {
++        if (getenv("LLAMA_GDN_NO_INPLACE")) {
++            return false;
++        }
++        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++            const auto t = ggml_backend_dev_type(ggml_backend_dev_get(i));
++            if (t != GGML_BACKEND_DEVICE_TYPE_CPU && t != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
++                return false;
++            }
++        }
++        return true;
++    }();
++    const size_t dst_offs = kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all);
++    if (cpu_only && s->view_src == ssm_states_all && s->view_offs == dst_offs && ggml_is_contiguous(s) &&
++        output->view_src && output->view_src->op == GGML_OP_GATED_DELTA_NET) {
++        ((int32_t *) output->view_src->op_params)[3] = 1; // ggml_set_op_params_i32 is ggml-internal
++        return output;
++    }
++
+     ggml_build_forward_expand(gf,
+             ggml_cpy(ctx0, new_state,
+                 ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+-                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
++                    dst_offs)));
+ 
+     return output;
+ }

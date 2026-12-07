@@ -1,0 +1,8 @@
+*.img
+*.img.xz
+*.tgz
+*.tar.gz
+*.deb
+SHA256SUMS
+firstboot/prebuilt/
+dash/kebab-dash/target/

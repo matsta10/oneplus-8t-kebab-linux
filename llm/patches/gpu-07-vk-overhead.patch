@@ -1,0 +1,389 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-06 02:10:22.733853670 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-06 04:11:35.342402373 +0000
+@@ -4892,7 +4892,12 @@
+ 
+     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
+         for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
++            if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
++                // shared-memory reductions: Turnip's subgroup ops are wrong at subgroup size 64
++                ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_shmem_"+std::to_string(i), topk_moe_f32_shmem_len, topk_moe_f32_shmem_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true);
++            } else {
+             ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
++            }
+         }
+     }
+ 
+@@ -7615,6 +7620,11 @@
+ 
+ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer);
+ 
++// rows per chunk when a MUL_MAT weight exceeds maxStorageBufferRange (multiple of 256: keeps chunk offsets aligned, and whole 32-row repack tiles)
++static uint32_t ggml_vk_mm_split_rows(const vk_device & dev, const ggml_tensor * src0) {
++    return std::min<uint64_t>(src0->ne[1], dev->properties.limits.maxStorageBufferRange / (2 * src0->nb[1]) / 256 * 256);
++}
++
+ static bool ggml_vk_q4_0_is_rp(const vk_device & dev, const ggml_tensor * t) {
+     if (!dev->q4_0_rp || t->type != GGML_TYPE_Q4_0 || t->buffer == nullptr) {
+         return false;
+@@ -7634,7 +7644,8 @@
+         !ggml_is_contiguous(t) || !ggml_backend_buffer_is_vk(t->buffer)) {
+         return false;
+     }
+-    if (!dev->q4_0_rp_all && (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || strncmp(t->name, "blk.", 4) != 0)) {
++    const bool lm_head = t->ne[2] == 1 && (strcmp(t->name, "output.weight") == 0 || strcmp(t->name, "token_embd.weight") == 0);
++    if (!dev->q4_0_rp_all && (ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || (strncmp(t->name, "blk.", 4) != 0 && !lm_head))) {
+         return false;
+     }
+     vk_buffer buf = ((ggml_backend_vk_buffer_context *)t->buffer->context)->dev_buffer;
+@@ -7643,7 +7654,10 @@
+     if (done.count(off)) {
+         return true;
+     }
+-    const size_t n = ggml_nbytes(t);
++    const size_t n_all = ggml_nbytes(t);
++    // a weight bigger than maxStorageBufferRange is repacked (and later read by ggml_vk_mul_mat) in the same row chunks
++    const uint32_t rows = n_all > dev->properties.limits.maxStorageBufferRange ? ggml_vk_mm_split_rows(dev, t) : (uint32_t)t->ne[1];
++    const size_t n = std::min(n_all, rows * t->nb[1] * (size_t)t->ne[2]);
+     if (!dev->q4_0_rp_tmp || dev->q4_0_rp_tmp->size < n) {
+         // ponytail: a replaced scratch may still be referenced by recorded commands, so retired ones are kept until exit
+         static std::vector<vk_buffer> retired;
+@@ -7652,17 +7666,23 @@
+         }
+         dev->q4_0_rp_tmp = ggml_vk_create_buffer_device(dev, std::max(n, (size_t)64 << 20));
+     }
+-    ggml_vk_sync_buffers(ctx, subctx);
+-    ggml_vk_buffer_copy_async(subctx, dev->q4_0_rp_tmp, 0, buf, off, n);
+-    ggml_vk_sync_buffers(ctx, subctx);
+-    const std::vector<uint32_t> pc = { (uint32_t)t->ne[1], (uint32_t)t->ne[0], 0, 0, (uint32_t)ggml_nelements(t) };
+     static const int rp_dbg = getenv("GGML_VK_RP_DBG") ? atoi(getenv("GGML_VK_RP_DBG")) : 0;  // bisect: 1 = skip repack shader
+-    if (rp_dbg != 1) {
+-    ggml_pipeline_request_descriptor_sets(ctx, dev->pipeline_q4_0_repack, 1);
+-    ggml_vk_dispatch_pipeline(ctx, subctx, dev->pipeline_q4_0_repack, { vk_subbuffer{ dev->q4_0_rp_tmp, 0, n }, vk_subbuffer{ buf, off, n } }, pc, { (uint32_t)(ggml_nelements(t) / 32), 1, 1 });
++    for (uint32_t r0 = 0; r0 < t->ne[1]; r0 += rows) {
++        const uint32_t cur = std::min<uint32_t>(rows, t->ne[1] - r0);
++        const size_t coff = off + r0 * t->nb[1];
++        const size_t cn = rows == t->ne[1] ? n_all : cur * t->nb[1];
++        const uint64_t nel = rows == t->ne[1] ? ggml_nelements(t) : (uint64_t)cur * t->ne[0];
++        ggml_vk_sync_buffers(ctx, subctx);
++        ggml_vk_buffer_copy_async(subctx, dev->q4_0_rp_tmp, 0, buf, coff, cn);
++        ggml_vk_sync_buffers(ctx, subctx);
++        const std::vector<uint32_t> pc = { (uint32_t)cur, (uint32_t)t->ne[0], 0, 0, (uint32_t)nel };
++        if (rp_dbg != 1) {
++        ggml_pipeline_request_descriptor_sets(ctx, dev->pipeline_q4_0_repack, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, dev->pipeline_q4_0_repack, { vk_subbuffer{ dev->q4_0_rp_tmp, 0, cn }, vk_subbuffer{ buf, coff, cn } }, pc, { (uint32_t)(nel / 32), 1, 1 });
++        }
++        ggml_vk_sync_buffers(ctx, subctx);
++        done.insert(coff);  // the chunk views ggml_vk_mul_mat builds start at these offsets
+     }
+-    ggml_vk_sync_buffers(ctx, subctx);
+-    done.insert(off);
+     return true;
+ }
+ 
+@@ -8248,7 +8268,7 @@
+     // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
+     uint32_t stride_batch_x = batch_n ? 0 : (qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0));
+     uint32_t stride_batch_y = batch_n ? ne10 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
+-    uint32_t stride_batch_d = batch_n ? ne20 : (ne20*ne21);
++    uint32_t stride_batch_d = batch_n ? (swap_inputs ? ne20 : (uint32_t)(dst->nb[1] / ggml_type_size(dst->type))) : (ne20*ne21);
+ 
+     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
+         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
+@@ -8787,28 +8807,52 @@
+     // where the M dimension is very large.
+     // Split_k doesn't work with M splitting.
+     // This only supports batchsize == 1.
+-    const size_t nbytes = ggml_nbytes(src0);
+-    const bool needs_split = dst->ne[2] == 1 && dst->ne[3] == 1 && nbytes > ctx->device->properties.limits.maxStorageBufferRange;
++    const size_t max_range = ctx->device->properties.limits.maxStorageBufferRange;
++    const bool needs_split = dst->ne[2] == 1 && dst->ne[3] == 1 && (ggml_nbytes(src0) > max_range || ggml_nbytes(dst) > max_range);
+     if (needs_split) {
+-        // Choose the number of rows that can fit (and divide by two, to allow for any additional offsets)
+-        const uint32_t M_split = ctx->device->properties.limits.maxStorageBufferRange / (2 * src0->nb[1]);
+-        uint32_t m_offset = 0;
+-        while (m_offset < dst->ne[0]) {
+-            const uint32_t cur_M_size = std::min(M_split, (uint32_t)(dst->ne[0] - m_offset));
+-            ggml_tensor dst2 = *dst;
+-            ggml_tensor src02 = *src0;
+-
+-            dst2.view_src = dst->view_src ? dst->view_src : dst;
+-            src02.view_src = src0->view_src ? src0->view_src : src0;
+-
+-            dst2.view_offs += m_offset * dst->nb[0];
+-            src02.view_offs += m_offset * src0->nb[1];
+-            dst2.ne[0] = cur_M_size;
+-            src02.ne[1] = cur_M_size;
+-
+-            ggml_vk_mul_mat_q_f16(ctx, subctx, &src02, src1, &dst2, true);
+-
+-            m_offset += cur_M_size;
++        // Choose the number of rows that can fit (and divide by two, to allow for any additional offsets).
++        // Multiples of 256 keep the chunk offsets aligned to minStorageBufferOffsetAlignment.
++        // Columns are split too when dst itself is too big (e.g. a 128k-vocab lm_head over a whole ubatch).
++        const uint32_t M_split = ggml_vk_mm_split_rows(ctx->device, src0);
++        const uint32_t N_split = std::max<uint64_t>(1, max_range / (2 * dst->nb[1]));
++        GGML_ASSERT(M_split > 0 && ctx->num_additional_fused_ops == 0 && ggml_is_contiguous(src1));
++        for (uint32_t n_offset = 0; n_offset < dst->ne[1]; n_offset += N_split) {
++            const uint32_t cur_N_size = std::min<uint64_t>(N_split, dst->ne[1] - n_offset);
++            ggml_tensor src12 = *src1;
++            src12.view_src = src1->view_src ? src1->view_src : src1;
++            src12.view_offs += n_offset * src1->nb[1];
++            src12.ne[1] = cur_N_size;
++            const ggml_tensor * src1c = cur_N_size == dst->ne[1] ? src1 : &src12;
++            // the y-conversion cache is keyed by tensor pointer, and src12 lives on the stack
++            ctx->prealloc_y_last_tensor_used = nullptr;
++            const bool use_vec = cur_N_size <= ggml_vk_mul_mat_vec_max_cols(ctx->device);
++            for (uint32_t m_offset = 0; m_offset < dst->ne[0]; m_offset += M_split) {
++                const uint32_t cur_M_size = std::min<uint64_t>(M_split, dst->ne[0] - m_offset);
++                ggml_tensor dst2 = *dst;
++                ggml_tensor src02 = *src0;
++
++                dst2.view_src = dst->view_src ? dst->view_src : dst;
++                src02.view_src = src0->view_src ? src0->view_src : src0;
++
++                dst2.view_offs += m_offset * dst->nb[0] + n_offset * dst->nb[1];
++                src02.view_offs += m_offset * src0->nb[1];
++                dst2.ne[0] = cur_M_size;
++                dst2.ne[1] = cur_N_size;
++                src02.ne[1] = cur_M_size;
++
++                if (use_vec) {
++                    // mat-vec takes a graph node: wrap the chunk in a one-node graph
++                    ggml_tensor * node = &dst2;
++                    node->src[0] = &src02;
++                    node->src[1] = (ggml_tensor *) src1c;
++                    ggml_cgraph g = {};
++                    g.size = 1; g.n_nodes = 1; g.nodes = &node;
++                    ggml_vk_mul_mat_vec_q_f16(ctx, subctx, &g, 0);
++                } else {
++                    ggml_vk_mul_mat_q_f16(ctx, subctx, &src02, src1c, &dst2, true);
++                }
++            }
++            ctx->prealloc_y_last_tensor_used = nullptr;
+         }
+     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
+         ggml_vk_fwht(ctx, subctx, src1, dst);
+@@ -16184,8 +16228,10 @@
+ 
+ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                       int node_idx, topk_moe_mode mode) {
+-    // Turnip a6xx: fused topk_moe fails TOPK_MOE tests (wrong expert weights) -> run unfused
+-    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
++    // Turnip a6xx: the subgroup variant fails TOPK_MOE tests (wrong expert weights); Qualcomm uses the shared-memory variant.
++    // GGML_VK_QC_NO_TOPK_MOE_FUSION=1 runs it unfused again.
++    static const bool qc_no_fuse = getenv("GGML_VK_QC_NO_TOPK_MOE_FUSION") != nullptr;
++    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM && qc_no_fuse) {
+         return false;
+     }
+ 
+@@ -17837,12 +17883,21 @@
+     };
+     // non-compute ops are never executed here; their size is bounded by the buffer allocation limit
+     const bool non_compute = ggml_op_is_empty(op->op);
++    // MUL_MAT with a huge 2D contiguous weight (e.g. a 128k-vocab lm_head) is split by rows in ggml_vk_mul_mat
++    const bool mm_row_split = op->op == GGML_OP_MUL_MAT && op->src[0] && ggml_is_contiguous(op->src[0]) &&
++                              op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
++                              ggml_nbytes(op->src[0]) <= device->max_buffer_size &&
++                              op->src[0]->nb[1] * 512 <= device->properties.limits.maxStorageBufferRange &&
++                              ggml_is_contiguous(op->src[1]) &&
++                              // Adreno: q6_K/q2_K/q3_K matmuls are wrong (test-backend-ops), keep such a lm_head on the CPU
++                              (device->vendor_id != VK_VENDOR_ID_QUALCOMM || op->src[0]->type == GGML_TYPE_Q4_0 || op->src[0]->type == GGML_TYPE_Q8_0 ||
++                               op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32);
+     for (int i = 0; i < GGML_MAX_SRC; i++) {
+-        if (op->src[i] && !non_compute && !tensor_size_supported(ggml_nbytes(op->src[i]))) {
++        if (op->src[i] && !non_compute && !(i == 0 && mm_row_split) && !tensor_size_supported(ggml_nbytes(op->src[i]))) {
+             return false;
+         }
+     }
+-    if (!non_compute && !tensor_size_supported(ggml_nbytes(op))) {
++    if (!non_compute && !(mm_row_split && op->nb[1] * 2 <= device->properties.limits.maxStorageBufferRange) && !tensor_size_supported(ggml_nbytes(op))) {
+         return false;
+     }
+ 
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp	2026-12-05 08:44:08.000000000 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp	2026-12-06 03:53:01.451128826 +0000
+@@ -47,6 +47,43 @@
+ 
+ const float INFINITY = 1.0 / 0.0;
+ 
++#ifdef TOPK_SHMEM
++// Turnip a6xx: subgroup arithmetic/shuffle are wrong at subgroup size 64, so reduce through shared memory.
++// One row per gl_LocalInvocationID.y; every invocation reaches every barrier (no early return).
++shared float sh_v[4][WARP_SIZE];
++shared float sh_s[4][WARP_SIZE];
++shared uint  sh_e[4][WARP_SIZE];
++#define LANE gl_LocalInvocationID.x
++#define LY   gl_LocalInvocationID.y
++float red_max(float v) {
++    sh_v[LY][LANE] = v;
++    barrier();
++    [[unroll]] for (uint s = WARP_SIZE / 2; s > 0; s >>= 1) {
++        if (LANE < s) { sh_v[LY][LANE] = max(sh_v[LY][LANE], sh_v[LY][LANE + s]); }
++        barrier();
++    }
++    const float r = sh_v[LY][0];
++    barrier();
++    return r;
++}
++float red_add(float v) {
++    sh_v[LY][LANE] = v;
++    barrier();
++    [[unroll]] for (uint s = WARP_SIZE / 2; s > 0; s >>= 1) {
++        if (LANE < s) { sh_v[LY][LANE] += sh_v[LY][LANE + s]; }
++        barrier();
++    }
++    const float r = sh_v[LY][0];
++    barrier();
++    return r;
++}
++#define SG_MAX(x) red_max(x)
++#define SG_ADD(x) red_add(x)
++#else
++#define SG_MAX(x) subgroupMax(x)
++#define SG_ADD(x) subgroupAdd(x)
++#endif
++
+ // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
+ void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit, const uint lane, const bool use_limit) {
+     float max_val = -INFINITY;
+@@ -60,7 +97,7 @@
+         }
+     }
+ 
+-    max_val = subgroupMax(max_val);
++    max_val = SG_MAX(max_val);
+ 
+     float sum = 0.f;
+ 
+@@ -77,7 +114,7 @@
+         }
+     }
+ 
+-    sum = subgroupAdd(sum);
++    sum = SG_ADD(sum);
+ 
+     const float inv_sum = 1.0f / sum;
+ 
+@@ -92,16 +129,23 @@
+ }
+ 
+ void main() {
++#ifdef TOPK_SHMEM
++    const uint row = gl_WorkGroupID.x * gl_WorkGroupSize.y + gl_LocalInvocationID.y;
++    const bool valid = row < n_rows;
++    const uint lane = gl_LocalInvocationID.x;
++#else
+     const uint row = gl_WorkGroupID.x * gl_WorkGroupSize.y + gl_SubgroupID;
+     if (row >= n_rows) {
+         return;
+     }
++    const bool valid = true;
++    const uint lane = gl_SubgroupInvocationID;
++#endif
+ 
+     const uint logits_offset = n_experts * row;
+     const uint bias_offset = 0; // 1D
+     const uint weights_offset = n_expert_used * row;
+     const uint ids_offset = n_experts * row;
+-    const uint lane = gl_SubgroupInvocationID;
+ 
+     float probs[experts_per_thread];
+     [[unroll]]
+@@ -112,7 +156,7 @@
+     [[unroll]]
+     for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+         const uint expert = i + lane;
+-        probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
++        probs[i / WARP_SIZE] = valid && (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
+     }
+ 
+     if (gating_func == GATING_FUNC_SOFTMAX) {
+@@ -174,6 +218,22 @@
+             }
+         }
+ 
++#ifdef TOPK_SHMEM
++        sh_v[LY][lane] = max_val; sh_s[LY][lane] = max_val_s; sh_e[LY][lane] = max_expert;
++        barrier();
++        [[unroll]] for (uint s = WARP_SIZE / 2; s > 0; s >>= 1) {
++            if (lane < s) {
++                const float val_s = sh_s[LY][lane + s];
++                const uint expert = sh_e[LY][lane + s];
++                if (val_s > sh_s[LY][lane] || (val_s == sh_s[LY][lane] && expert < sh_e[LY][lane])) {
++                    sh_v[LY][lane] = sh_v[LY][lane + s]; sh_s[LY][lane] = val_s; sh_e[LY][lane] = expert;
++                }
++            }
++            barrier();
++        }
++        max_val = sh_v[LY][0]; max_val_s = sh_s[LY][0]; max_expert = sh_e[LY][0];
++        barrier();
++#else
+         [[unroll]]
+         for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+             const float val    = subgroupShuffleXor(max_val, mask);
+@@ -185,6 +245,7 @@
+                 max_expert = expert;
+             }
+         }
++#endif
+ 
+         if ((k & (WARP_SIZE - 1)) == lane) {
+             output_weights[k / WARP_SIZE] = max_val;
+@@ -193,13 +254,15 @@
+         if ((max_expert & (WARP_SIZE - 1)) == lane) {
+             selection_probs[max_expert / WARP_SIZE] = -INFINITY;
+ 
+-            ids[ids_offset + k] = max_expert;
++            if (valid) {
++                ids[ids_offset + k] = max_expert;
++            }
+             wt_sum += max_val;
+         }
+     }
+ 
+     if (with_norm != 0) {
+-        wt_sum              = subgroupAdd(wt_sum);
++        wt_sum              = SG_ADD(wt_sum);
+         wt_sum              = clamp(wt_sum, clamp_min, clamp_max) + norm_bias;
+         const float inv_sum = 1.0f / wt_sum;
+ 
+@@ -216,7 +279,7 @@
+     [[unroll]]
+     for (uint i = 0; i < experts_per_thread; ++i) {
+         uint idx = i * WARP_SIZE + lane;
+-        if (idx < n_expert_used) {
++        if (valid && idx < n_expert_used) {
+             weights[weights_offset + idx] = output_scale * output_weights[i] + output_bias;
+         }
+     }
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-06 02:10:22.730798709 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-06 03:53:01.451728886 +0000
+@@ -1283,6 +1283,7 @@
+     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+ 
+     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
++    string_to_spv("topk_moe_f32_shmem", "topk_moe.comp", {{"TOPK_SHMEM", "1"}});
+ 
+     for (auto &c : compiles) {
+         c.wait();
+--- a/tests/test-backend-ops.cpp	2026-12-06 02:10:22.776129945 +0000
++++ b/tests/test-backend-ops.cpp	2026-12-06 02:54:53.264218243 +0000
+@@ -13896,6 +13896,10 @@
+     for (int m : {512, 2048, 6144}) for (int n : {9, 64, 128, 256}) for (int k : {2048, 7168}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+     }
++    // 128k-vocab lm_head bigger than a 128 MiB maxStorageBufferRange: row split (n<=8 mat-vec, n=33 matmul) and row+column split (n=300)
++    for (int n : {1, 3, 33, 300}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128000, n, 2048, {1, 1}, {1, 1}));
++    }
+ #if 0
+     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
+     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.
+@@ -15985,6 +15989,7 @@
+     for (auto mk : std::vector<std::array<int, 2>>{{2048, 2048}, {6144, 2048}, {7168, 2048}, {2048, 7168}, {512, 2048}}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
+     }
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128000, 1, 2048, {1, 1}, {1, 1}));  // lm_head
+ 
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

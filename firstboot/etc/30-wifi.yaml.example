@@ -1,0 +1,9 @@
+# Copy to /etc/netplan/30-wifi.yaml, fill in your network, chmod 600, then: netplan apply
+network:
+  version: 2
+  wifis:
+    wlp1s0:
+      dhcp4: true
+      access-points:
+        "YOUR-SSID":
+          password: "YOUR-PASSWORD"

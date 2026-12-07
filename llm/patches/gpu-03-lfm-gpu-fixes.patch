@@ -1,0 +1,69 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-05 17:36:29.588376237 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-05 19:58:14.663770968 +0000
+@@ -4245,7 +4245,8 @@
+                                   sizeof(int) * device->subgroup_size +
+                                   2 * sizeof(int) +
+                                   2 * (BLOCK_SIZE / device->subgroup_size) * sizeof(int);
+-            if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_shuffle && device->subgroup_ballot &&
++            // Turnip (a6xx) gives wrong ballot/shuffle results in the nary search at subgroup 64 -> use the shmem argsort variant
++            if (device->vendor_id != VK_VENDOR_ID_QUALCOMM && device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_shuffle && device->subgroup_ballot &&
+                 nary_shmem <= device->properties.limits.maxComputeSharedMemorySize) {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_nary_search_f32_len, topk_nary_search_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, device->subgroup_size, device->subgroup_size_log2}, 1, true, true, device->subgroup_size);
+             } else if (2 * sizeof(int) * BLOCK_SIZE <= device->properties.limits.maxComputeSharedMemorySize) {
+@@ -4260,7 +4261,7 @@
+         const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
+         // the bucket scan needs one invocation per radix bucket
+         if (BLOCK_SIZE >= 256) {
+-            if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
++            if (device->vendor_id != VK_VENDOR_ID_QUALCOMM && device->subgroup_arithmetic && device->subgroup_require_full_support) {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
+             } else {
+@@ -5193,6 +5194,11 @@
+         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
+         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
++        // Turnip/Adreno 6xx: integer-dot mul_mm/mmvq (q8_1 B) give wrong results (q4_0 n>=2 ERR~1 in
++        // test-backend-ops, also on Mesa main), which garbles prompt processing. Use the float paths instead.
++        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && !getenv("GGML_VK_FORCE_INTEGER_DOT_PRODUCT")) {
++            device->integer_dot_product = false;
++        }
+ 
+         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
+ 
+@@ -16092,6 +16098,10 @@
+ 
+ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                       int node_idx, topk_moe_mode mode) {
++    // Turnip a6xx: fused topk_moe fails TOPK_MOE tests (wrong expert weights) -> run unfused
++    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
++        return false;
++    }
+ 
+     const ggml_tensor * softmax;
+     const ggml_tensor * weights;
+@@ -17713,6 +17723,13 @@
+ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+     const vk_device& device = ggml_vk_get_device(ctx->device);
++    // debug: GGML_VK_DISABLE_OPS=MUL_MAT_ID,TOP_K,... forces those ops (or unary names) off Vulkan
++    if (const char * dis = getenv("GGML_VK_DISABLE_OPS")) {
++        const std::string s = std::string(",") + dis + ",";
++        if (s.find(std::string(",") + ggml_op_name(op->op) + ",") != std::string::npos) return false;
++        if (op->op == GGML_OP_UNARY && s.find(std::string(",") + ggml_unary_op_name(ggml_get_unary_op(op)) + ",") != std::string::npos) return false;
++        if (op->op == GGML_OP_GLU && s.find(std::string(",") + ggml_glu_op_name(ggml_get_glu_op(op)) + ",") != std::string::npos) return false;
++    }
+ 
+     const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&
+                           device->shader_int64 && device->buffer_device_address;
+--- a/ggml/src/ggml-backend.cpp	2026-12-05 08:44:08.000000000 +0000
++++ b/ggml/src/ggml-backend.cpp	2026-12-05 19:33:54.346106502 +0000
+@@ -1369,7 +1369,7 @@
+     if (tensor->buffer || (tensor->view_src && tensor->view_src->buffer)) {
+         // since the tensor is pre-allocated, it cannot be moved to another backend
+         ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+-        GGML_ABORT("pre-allocated tensor (%s) in a buffer (%s) that cannot run the operation (%s)", tensor->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op));
++        GGML_ABORT("pre-allocated tensor (%s) in a buffer (%s) that cannot run the operation (%s) dst=%s src0=%s[%lld,%lld,%lld,%lld] src1=%s", tensor->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op), ggml_type_name(tensor->type), tensor->src[0]?ggml_type_name(tensor->src[0]->type):"-", tensor->src[0]?(long long)tensor->src[0]->ne[0]:0, tensor->src[0]?(long long)tensor->src[0]->ne[1]:0, tensor->src[0]?(long long)tensor->src[0]->ne[2]:0, tensor->src[0]?(long long)tensor->src[0]->ne[3]:0, tensor->src[1]?ggml_type_name(tensor->src[1]->type):"-");
+     }
+ 
+     // graph input

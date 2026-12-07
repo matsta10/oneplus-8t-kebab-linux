@@ -1,0 +1,23 @@
+[Unit]
+Description=llama-server (Adreno 650 Vulkan/Turnip, Ling-3.0-tiny Q4_0) on port 8081
+After=network-online.target gpu-cap.service
+Wants=network-online.target
+# RAM is too tight for both servers; run one at a time.
+Conflicts=llama-server.service
+ConditionPathExists=/opt/llama/gpu/llama-server
+ConditionPathExists=/opt/mesa-fd/share/vulkan/icd.d/freedreno_icd.aarch64.json
+
+[Service]
+WorkingDirectory=/opt/llama/gpu
+Environment=FD_DEV_FEATURES=supports_double_threadsize=0
+Environment=HOME=/root
+Environment=GGML_VK_NO_F16Y=1
+Environment=VK_ICD_FILENAMES=/opt/mesa-fd/share/vulkan/icd.d/freedreno_icd.aarch64.json
+# The kernel kills GPU submits after ~250 ms by default; large prefill needs more.
+ExecStartPre=+/bin/sh -c "for f in /sys/kernel/debug/dri/*/hangcheck_period_ms; do echo 4000 > $f; done"
+ExecStart=/usr/bin/taskset -c 4-7 /opt/llama/gpu/llama-server --prio 2 -m /models/Ling-3.0-tiny-Q4_0-pure.gguf --alias ling-3.0-tiny-gpu -ngl 99 -c 8192 -ub 512 -b 512 -t 4 --parallel 1 --host 0.0.0.0 --port 8081 --metrics --slots
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

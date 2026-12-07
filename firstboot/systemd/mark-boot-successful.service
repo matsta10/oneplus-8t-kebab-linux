@@ -1,0 +1,10 @@
+[Unit]
+Description=Mark this A/B slot as successfully booted (stops ABL falling back to the other slot)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/qbootctl -m
+
+[Install]
+WantedBy=multi-user.target

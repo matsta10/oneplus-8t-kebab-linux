@@ -1,0 +1,334 @@
+Subject: [PATCH 1/6] arm64: dts: qcom: sm8250 + kebab: GPU OPPs/ACD, OTG, 9 V PD, MP2650, pcie2 modem
+
+Board DT for the OnePlus 8T (kebab) and the sm8250.dtsi GPU OPP table (305..925 MHz,
+ACD, GMU qmp, gfx-mem interconnect). Kebab: GPU interconnect + per-OPP bandwidth,
+i2c5 + MP2650 (OTG regulator and 2S charger), connector vbus-supply, sink-pdos
+5 V/3 A + 9 V/2 A, pcie2 + MBI + AP2MDM/MDM2AP pinctrl for the SDX55.
+
+Origins: sm8250.dtsi GPU tuning from armada-os/armada (9998-sm8250-gpu-tuning);
+modem DT block from jfbobier/Oneplus-8T-kebab-pmos-bringup and minhtritt1996/lemonades-linux.
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-oneplus-kebab.dts b/arch/arm64/boot/dts/qcom/sm8250-oneplus-kebab.dts
+index 8b510726e..2ae41010f 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-oneplus-kebab.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-oneplus-kebab.dts
+@@ -259,10 +259,59 @@ &vreg_f {
+  * data role and draws default USB current. TCPM needs typec-power-opmode on
+  * a port without PD, or the Type-C driver fails its probe.
+  */
++/*
++ * USB-C OTG power: without a vbus supply the typec port gets a dummy
++ * regulator, so in source/host role VBUS never turns on ("vbus vsafe5v
++ * fail") and bus-powered devices (e.g. an r8153 Ethernet adapter) get no
++ * 5 V. Use the PM8150B OTG boost, capped at 1.5 A.
++ */
++&pm8150b_vbus {
++	regulator-max-microamp = <1500000>;
++};
++
++/*
++ * v7.2: OTG VBUS comes from the MP2650 buck-boost, not the PM8150B: the 8T has
++ * a 2S battery and the vendor kernel routes OTG to the MP2650 when
++ * vbatt_num = 2 (oplus_battery_msm8250.c smblib_vbus_regulator_enable()).
++ * MP2650 sits on QUP SE5 I2C at 0x5c, OTG_EN pin = PM8150 GPIO3 (stock
++ * kona-mtp.dtsi). v7.3: the same driver also programs a conservative
++ * 2S charge profile and exposes power_supply "mp2650-charger".
++ */
++&i2c5 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	mp2650_otg: charger@5c {
++		compatible = "mps,mp2650-otg";
++		reg = <0x5c>;
++		enable-gpios = <&pm8150_gpios 3 GPIO_ACTIVE_HIGH>;
++		regulator-name = "mp2650-otg";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++	};
++};
++
++/*
++ * v7.2: PD on (pd-disable dropped) with Nura 0094/0097/0098 role-swap fixes.
++ * Note the v6 comment above: with PD on, TCPM once hard-reset the USB link to
++ * a laptop that never answered PD; re-check gadget mode (usb0) on the Mac.
++ * typec-power-opmode is inert with PD on.
++ */
+ &pm8150b_typec {
+ 	connector {
+-		pd-disable;
+ 		typec-power-opmode = "default";
++		vbus-supply = <&mp2650_otg>;
++		/*
++		 * v7.3: ask PD chargers for 9 V. 9 V x 2 A = 18 W, below the stock
++		 * kebab non-VOOC PD path (kona-mtp.dtsi qcom,pd_input_current_charger_ma
++		 * <3000> at up to 9 V via SMB5/MP2650). The MP2650 input limit is 2 A.
++		 */
++		op-sink-microwatt = <18000000>;
++		sink-pdos = <PDO_FIXED(5000, 3000,
++			     PDO_FIXED_DUAL_ROLE |
++			     PDO_FIXED_USB_COMM |
++			     PDO_FIXED_DATA_SWAP)
++			     PDO_FIXED(9000, 2000, 0)>;
+ 	};
+ };
+ 
+@@ -446,3 +495,76 @@ &qca639x {
+ &wlan0 {
+ 	qcom,calibration-variant = "OnePlus_8T";
+ };
++
++/*
++ * v6: GPU interconnect, ACD, qcom,qmp and the 305..925 MHz OPP ladder come from
++ * Armada/ROCKNIX 9998-sm8250-gpu-tuning (sm8250.dtsi). Keep the v4/v5 12 GB/s
++ * DDR vote (measured clpeak 24.4 -> 29.3 GB/s) on the OPPs we run decode at;
++ * 9998 votes 8.17 GB/s there. Lower OPPs keep 9998s smaller idle votes.
++ * ponytail: OPPs above 670 are for testing only; gpu-cap.service on the phone
++ * caps max_freq at boot.
++ */
++&gpu_opp_table {
++	opp-925000000 { opp-peak-kBps = <12000000>; };
++	opp-905000000 { opp-peak-kBps = <12000000>; };
++	opp-855000000 { opp-peak-kBps = <12000000>; };
++	opp-800000000 { opp-peak-kBps = <12000000>; };
++	opp-750000000 { opp-peak-kBps = <12000000>; };
++	opp-725000000 { opp-peak-kBps = <12000000>; };
++	opp-700000000 { opp-peak-kBps = <12000000>; };
++	opp-670000000 { opp-peak-kBps = <12000000>; };
++	opp-650000000 { opp-peak-kBps = <12000000>; };
++	opp-587000000 { opp-peak-kBps = <12000000>; };
++};
++
++/*
++ * v8: SDX55 modem on pcie2 (v5 disabled it: boot froze). Taken from
++ * jfbobier/Oneplus-8T-kebab-pmos-bringup: route the modem's MSIs through the
++ * GICv3 MBI path (with the DWC internal MSI receiver the endpoint's writes
++ * fault in its SMMU domain at iova 0x64100000), and drive the AP2MDM ESOC lines
++ * to "AP up, healthy". OxygenOS uses SPI 832..863 via SETSPI 0x17a10040; MBI
++ * ranges are absolute INTIDs, hence 864..895. Supplies come from
++ * sm8250-oneplus-common.dtsi. Kill switch: oplus-v8-nomodem.img has this
++ * node disabled again (same kernel and modules).
++ */
++&pcie2 {
++	msi-parent = <&intc>;
++	/*
++	 * ESOC lines as pinctrl states (lemonades 8.1), applied when pcie-qcom
++	 * probes rather than as boot-time hogs: AP2MDM status gpio56 high,
++	 * errfatal gpio57 low; MDM2AP status/errfatal gpio3/gpio1 as inputs.
++	 */
++	pinctrl-0 = <&pcie2_default_state &mdm2ap_active
++		     &mdm_ap2mdm_status_active &mdm_ap2mdm_errfatal_active>;
++	pinctrl-names = "default";
++	status = "okay";
++};
++
++&pcie2_phy {
++	status = "okay";
++};
++
++&intc {
++	msi-controller;
++	mbi-ranges = <864 32>;
++	mbi-alias = <0x0 0x17a10000>;
++};
++
++&tlmm {
++	/* mdm2ap_active (gpio1/3 inputs) comes from sm8250.dtsi */
++	mdm_ap2mdm_status_active: mdm-ap2mdm-status-active-state {
++		pins = "gpio56";
++		function = "gpio";
++		drive-strength = <16>;
++		output-high;
++		bias-disable;
++	};
++
++	mdm_ap2mdm_errfatal_active: mdm-ap2mdm-errfatal-active-state {
++		pins = "gpio57";
++		function = "gpio";
++		drive-strength = <16>;
++		output-low;
++		bias-disable;
++	};
++};
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index 20764b606..22cfc4187 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -2197,8 +2197,8 @@ pcie0: pcie@1c00000 {
+ 				      "tbu",
+ 				      "ddrss_sf_tbu";
+ 
+-			iommu-map = <0x0   &apps_smmu 0x1c00 0x1>,
+-				    <0x100 &apps_smmu 0x1c01 0x1>;
++			iommu-map = <0x0   &apps_smmu 0x1c00 0x0 0x1>,
++				    <0x100 &apps_smmu 0x1c01 0x0 0x1>;
+ 
+ 			resets = <&gcc GCC_PCIE_0_BCR>;
+ 			reset-names = "pci";
+@@ -2324,8 +2324,8 @@ pcie1: pcie@1c08000 {
+ 			assigned-clocks = <&gcc GCC_PCIE_1_AUX_CLK>;
+ 			assigned-clock-rates = <19200000>;
+ 
+-			iommu-map = <0x0   &apps_smmu 0x1c80 0x1>,
+-				    <0x100 &apps_smmu 0x1c81 0x1>;
++			iommu-map = <0x0   &apps_smmu 0x1c80 0x0 0x1>,
++				    <0x100 &apps_smmu 0x1c81 0x0 0x1>;
+ 
+ 			resets = <&gcc GCC_PCIE_1_BCR>;
+ 			reset-names = "pci";
+@@ -2451,8 +2451,8 @@ pcie2: pcie@1c10000 {
+ 			assigned-clocks = <&gcc GCC_PCIE_2_AUX_CLK>;
+ 			assigned-clock-rates = <19200000>;
+ 
+-			iommu-map = <0x0   &apps_smmu 0x1d00 0x1>,
+-				    <0x100 &apps_smmu 0x1d01 0x1>;
++			iommu-map = <0x0   &apps_smmu 0x1d00 0x0 0x1>,
++				    <0x100 &apps_smmu 0x1d01 0x0 0x1>;
+ 
+ 			resets = <&gcc GCC_PCIE_2_BCR>;
+ 			reset-names = "pci";
+@@ -2946,6 +2946,9 @@ gpu: gpu@3d00000 {
+ 
+ 			iommus = <&adreno_smmu 0 0x401>;
+ 
++			interconnects = <&gem_noc MASTER_GRAPHICS_3D 0 &mc_virt SLAVE_EBI_CH0 0>;
++			interconnect-names = "gfx-mem";
++
+ 			operating-points-v2 = <&gpu_opp_table>;
+ 
+ 			qcom,gmu = <&gmu>;
+@@ -2963,46 +2966,124 @@ gpu_zap_shader: zap-shader {
+ 			gpu_opp_table: opp-table {
+ 				compatible = "operating-points-v2";
+ 
++				opp-925000000 {
++					opp-hz = /bits/ 64 <925000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
++				opp-905000000 {
++					opp-hz = /bits/ 64 <905000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
++				opp-855000000 {
++					opp-hz = /bits/ 64 <855000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
++				opp-800000000 {
++					opp-hz = /bits/ 64 <800000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
++				opp-750000000 {
++					opp-hz = /bits/ 64 <750000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
++				opp-725000000 {
++					opp-hz = /bits/ 64 <725000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
++				opp-700000000 {
++					opp-hz = /bits/ 64 <700000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
+ 				opp-670000000 {
+ 					opp-hz = /bits/ 64 <670000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
+-					opp-supported-hw = <0xa>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
++				};
++
++				opp-650000000 {
++					opp-hz = /bits/ 64 <650000000>;
++					opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
++					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
+ 				};
+ 
+ 				opp-587000000 {
+ 					opp-hz = /bits/ 64 <587000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+ 					opp-supported-hw = <0xb>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <8171875>;
+ 				};
+ 
+ 				opp-525000000 {
+ 					opp-hz = /bits/ 64 <525000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L2>;
+ 					opp-supported-hw = <0xf>;
++					qcom,opp-acd-level = <0x802b5ffd>;
++					opp-peak-kBps = <6074218>;
+ 				};
+ 
+ 				opp-490000000 {
+ 					opp-hz = /bits/ 64 <490000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+ 					opp-supported-hw = <0xf>;
++					qcom,opp-acd-level = <0xa02b5ffd>;
++					opp-peak-kBps = <6074218>;
+ 				};
+ 
+ 				opp-441600000 {
+ 					opp-hz = /bits/ 64 <441600000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
+ 					opp-supported-hw = <0xf>;
++					qcom,opp-acd-level = <0xa02b5ffd>;
++					opp-peak-kBps = <6074218>;
+ 				};
+ 
+ 				opp-400000000 {
+ 					opp-hz = /bits/ 64 <400000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
+ 					opp-supported-hw = <0xf>;
++					qcom,opp-acd-level = <0xa02b5ffd>;
++					opp-peak-kBps = <3972656>;
+ 				};
+ 
+ 				opp-305000000 {
+ 					opp-hz = /bits/ 64 <305000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+ 					opp-supported-hw = <0xf>;
++					qcom,opp-acd-level = <0xa02b5ffd>;
++					opp-peak-kBps = <1761718>;
+ 				};
+ 			};
+ 		};
+@@ -3033,6 +3114,8 @@ gmu: gmu@3d6a000 {
+ 
+ 			iommus = <&adreno_smmu 5 0x400>;
+ 
++			qcom,qmp = <&aoss_qmp>;
++
+ 			operating-points-v2 = <&gmu_opp_table>;
+ 
+ 			status = "disabled";

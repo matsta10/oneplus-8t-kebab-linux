@@ -1,0 +1,19 @@
+[package]
+name = "kebab-dash"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Full-screen pixel dashboard for the OnePlus 8T AMOLED (llama.cpp + Adreno 650)"
+
+[dependencies]
+fontdue = "=0.9.3"
+libc = "0.2"
+png = "0.17"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

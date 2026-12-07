@@ -1,0 +1,10 @@
+[Unit]
+Description=Blank screen after idle, wake on touch/key
+
+[Service]
+Environment=IDLE=60
+ExecStart=/usr/local/bin/screen-idle.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

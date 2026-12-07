@@ -1,0 +1,109 @@
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index c07f0f700..6a03ed103 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -5785,6 +5785,94 @@ is_noop_subreg_move(struct ir3_instruction *instr)
+           ra_num_to_physreg(src->num, src->flags) + offset;
+ }
+ 
++static void
++dp_src3_alu(struct ir3_builder *b, opc_t opc, unsigned dst, unsigned a,
++            unsigned c, unsigned flags)
++{
++   struct ir3_instruction *i = ir3_build_instr(b, opc, 1, opc == OPC_MOV ? 1 : 2);
++   if (opc == OPC_MOV) {
++      i->cat1.src_type = TYPE_U32;
++      i->cat1.dst_type = TYPE_U32;
++   }
++   ir3_dst_create(i, dst, flags)->wrmask = 1;
++   ir3_src_create(i, a, flags)->wrmask = 1;
++   if (opc != OPC_MOV)
++      ir3_src_create(i, c, flags)->wrmask = 1;
++}
++
++static void
++dp_src3_swap(struct ir3_builder *b, unsigned r, unsigned s, unsigned flags)
++{
++   dp_src3_alu(b, OPC_XOR_B, r, r, s, flags);
++   dp_src3_alu(b, OPC_XOR_B, s, s, r, flags);
++   dp_src3_alu(b, OPC_XOR_B, r, r, s, flags);
++}
++
++/* a6xx dp2acc/dp4acc read the accumulator (src3) incorrectly (as zero or
++ * garbage) when src1, src2 and src3 all have the same register-number parity,
++ * i.e. all three come from the same register-file bank. Confirmed on a650 with
++ * computerator. RA does not know about this, so after scheduling move the
++ * accumulator into a register of the other parity.
++ */
++static bool
++ir3_fixup_dp_src3(struct ir3 *ir)
++{
++   bool progress = false;
++
++   foreach_block (block, &ir->block_list) {
++      foreach_instr_safe (instr, &block->instr_list) {
++         if (instr->opc != OPC_DP2ACC && instr->opc != OPC_DP4ACC)
++            continue;
++
++         struct ir3_register *acc = instr->srcs[2];
++         struct ir3_register *s1 = instr->srcs[0], *s2 = instr->srcs[1];
++         const unsigned bad = IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_RELATIV |
++                              IR3_REG_HALF;
++         if ((acc->flags | s1->flags | s2->flags) & bad)
++            continue;
++         unsigned par = acc->num & 1;
++         if ((s1->num & 1) != par || (s2->num & 1) != par)
++            continue;
++
++         unsigned flags = acc->flags & IR3_REG_SHARED;
++         unsigned S = acc->num, R = S ^ 1;
++         struct ir3_register *dst = instr->dsts[0];
++         struct ir3_builder b = ir3_builder_at(ir3_before_instr(instr));
++
++         if ((dst->num & 1) != par && !(dst->flags & IR3_REG_SHARED) == !flags &&
++             dst->num != s1->num && dst->num != s2->num) {
++            /* cheap case: copy the accumulator into the destination */
++            dp_src3_alu(&b, OPC_MOV, dst->num, S, 0, flags);
++            acc->num = dst->num;
++            progress = true;
++            continue;
++         }
++
++         /* general case: temporarily swap the accumulator with its neighbour
++          * of the other parity, redirecting any other source that lives there.
++          */
++         dp_src3_swap(&b, R, S, flags);
++         if ((s1->flags & IR3_REG_SHARED) == flags && !(s1->flags & IR3_REG_CONST)) {
++            if (s1->num == R) s1->num = S; else if (s1->num == S) s1->num = R;
++         }
++         if ((s2->flags & IR3_REG_SHARED) == flags && !(s2->flags & IR3_REG_CONST)) {
++            if (s2->num == R) s2->num = S; else if (s2->num == S) s2->num = R;
++         }
++         acc->num = R;
++         bool dst_same_file = (dst->flags & IR3_REG_SHARED) == flags;
++         if (dst_same_file && dst->num == S)
++            dst->num = R;      /* R = result, S = R_old; swap -> S = result */
++         else if (dst_same_file && dst->num == R)
++            dst->num = S;      /* S = result, R = S_old; swap -> R = result */
++         struct ir3_builder a = ir3_builder_at(ir3_after_instr(instr));
++         dp_src3_swap(&a, R, S, flags);
++         progress = true;
++      }
++   }
++
++   return progress;
++}
++
+ static bool
+ ir3_remove_noop_subreg_moves(struct ir3 *ir)
+ {
+@@ -6219,6 +6307,9 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+    IR3_PASS(ir, ir3_remove_noop_subreg_moves);
+    IR3_PASS(ir, ir3_postsched, so);
+    IR3_PASS(ir, ir3_merge_rpt, so);
++   /* after postsched, so the fixup sequences are not reordered */
++   if (ir->compiler->info->props.has_dp2acc || ir->compiler->info->props.has_dp4acc)
++      IR3_PASS(ir, ir3_fixup_dp_src3);
+ 
+    IR3_PASS(ir, ir3_legalize_relative);
+    IR3_PASS(ir, ir3_lower_subgroups);

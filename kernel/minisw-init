@@ -1,0 +1,32 @@
+#!/bin/sh
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+echo 1 > /proc/sys/kernel/printk
+say() { echo "MINIRFS: $*" > /dev/tty0; }
+n=0; P=""
+while [ $n -lt 30 ] && [ -z "$P" ]; do
+  for u in /sys/class/block/*/uevent; do
+    while read l; do [ "$l" = "PARTNAME=userdata" ] && P=${u%/uevent}; done < $u
+  done
+  [ -z "$P" ] && { sleep 1; n=$((n+1)); }
+done
+D=/dev/${P##*/}
+say "userdata = $D"
+if mount -t ext4 $D /root; then
+  say "mounted, switching root"
+  ls /root/sbin/init > /dev/tty0 2>&1
+  umount /sys; umount /proc
+  mount -t devtmpfs devtmpfs /root/dev 2>/dev/null
+  exec run-init /root /sbin/init
+fi
+say "mount failed - USB debug mode"
+mount -t configfs configfs /sys/kernel/config
+G=/sys/kernel/config/usb_gadget/kebab
+mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/ncm.usb0
+echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct
+echo ncm > $G/configs/c.1/strings/0x409/configuration
+ln -s $G/functions/ncm.usb0 $G/configs/c.1/
+ls /sys/class/udc > $G/UDC
+ipconfig ip=172.16.42.1::0.0.0.0:255.255.255.0::usb0:none
+while true; do sleep 3600; done

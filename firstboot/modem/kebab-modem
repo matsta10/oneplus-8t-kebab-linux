@@ -1,0 +1,94 @@
+#!/bin/sh
+# SDX55 modem on the OnePlus 8T, kebab-v8 kernel. Opt-in; nothing here runs at
+# boot until you "enable" it.
+#
+#   kebab-modem backup    copy the modem/NV/EFS partitions to /root (read only)
+#   kebab-modem install   firmware + EFS images into /lib/firmware/sdx55m
+#   kebab-modem start     TFTP + EFS sync, load MHI, wait for mission mode
+#   kebab-modem status    read-only QMI checks (IDs masked, bands, networks)
+#   kebab-modem stop      stop services, unload modules
+#   kebab-modem enable    start the modem at every boot (removes the kill switch)
+#   kebab-modem disable   back to manual (restores the kill switch)
+#   kebab-modem mountfw   used by tqftpserv-sdx55.service
+#
+# Never writes to any partition. EFS write-back (mhi_efs_sync -W) is not used:
+# the sync service exports to /var/lib/mhi-efs only.
+set -u
+FW=/lib/firmware/sdx55m
+P=/dev/disk/by-partlabel
+SUF=$(qbootctl -x 2>/dev/null | tr -d ' \n'); SUF=${SUF:-_a}   # current slot, e.g. _a
+KS=/etc/modprobe.d/sdx55-killswitch.conf
+mask() { sed -E 's/[0-9]{9,}/<masked>/g'; }
+ok() { echo "PASS: $*"; }
+bad() { echo "FAIL: $*"; exit 1; }
+
+mountfw() {
+	mkdir -p /mnt/modemfw /var/lib/tqftpserv /var/lib/mhi-efs
+	mountpoint -q /mnt/modemfw || mount -o ro "$P/modem$SUF" /mnt/modemfw || bad "mount modem$SUF"
+	ln -sfn /mnt/modemfw/image/modem_pr /lib/firmware/qcom/sm8250/OnePlus/kebab/modem_pr
+}
+
+case "${1:-}" in
+backup)
+	B=/root/modem-backup-$(date +%Y%m%d-%H%M%S); mkdir -p "$B"; chmod 700 "$B"
+	for p in modem_a modem_b mdm1m9kefs1 mdm1m9kefs2 mdm1m9kefs3 mdm_oem_stanvbk \
+	         mdm_oem_dycnvbk mdm1oemnvbktmp mdmddr modemst1 modemst2 fsg fsc spunvm persist; do
+		[ -e "$P/$p" ] || { echo "skip $p (absent)"; continue; }
+		dd if="$P/$p" of="$B/$p.img" bs=4M status=none
+	done
+	(cd "$B" && sha256sum ./*.img > SHA256SUMS)
+	ok "backup in $B. It holds your IMEI and RF calibration: copy it off the phone, never share it."
+	;;
+install)
+	uname -r | grep -q kebab-v8 || bad "kernel is $(uname -r), need 7.2.0-kebab-v8"
+	for f in /usr/local/bin/tqftpserv-sdx55 /usr/local/bin/mhi_efs_sync; do [ -x $f ] || bad "missing $f (see docs/modem.md)"; done
+	ls -d /root/modem-backup-* >/dev/null 2>&1 || bad "run 'kebab-modem backup' first"
+	mountfw
+	mkdir -p $FW
+	cp /mnt/modemfw/image/sdx55m/* $FW/ || bad "no image/sdx55m in modem$SUF"
+	rm -f $FW/efs*.bin
+	for n in 1 2 3; do dd if=$P/mdm1m9kefs$n of=$FW/efs$n.bin bs=1M status=none; done
+	chmod 600 $FW/*
+	ok "firmware from modem$SUF installed, nothing written to any partition"
+	;;
+start)
+	systemctl start kebab-pcie2-no-runtime-pm tqftpserv-sdx55 || bad "tqftpserv"
+	modprobe qrtr_mhi; modprobe mhi_wwan_ctrl
+	systemctl start mhi-efs-sync
+	modprobe -i mhi_pci_generic && modprobe -i mhi_sahara_modem || bad "modprobe"
+	echo "waiting up to 180 s for mission mode (NAS service on QRTR node 3)"
+	mm() { qrtr-lookup 2>/dev/null | awk '$4==3' | grep -q "Network Access Service"; }
+	for i in $(seq 180); do mm && break; sleep 1; done
+	mm && ok "mission mode" || bad "no mission mode; see dmesg | grep -iE 'mhi|sahara'"
+	[ -e /dev/wwan0efs0 ] && ok "/dev/wwan0efs0" || echo "WARN: no /dev/wwan0efs0"
+	;;
+status)
+	command -v qmicli >/dev/null || bad "apt install libqmi-utils"
+	Q="qmicli -p -d qrtr://3"
+	$Q --dms-get-ids 2>&1 | mask
+	$Q --dms-get-band-capabilities 2>&1 | head -20
+	$Q --dms-get-capabilities 2>&1 | grep -E "Networks|Max"
+	$Q --uim-get-card-status 2>&1 | grep -E "Card state|Application state|PIN1 state" | mask
+	dmesg | grep -cE "ERRFATAL|SYS ERROR" | sed 's/^/modem crash lines in dmesg: /'
+	;;
+stop)
+	systemctl stop mhi-efs-sync tqftpserv-sdx55
+	modprobe -r mhi_sahara_modem mhi_wwan_ctrl qrtr_mhi mhi_net 2>/dev/null
+	[ -e /sys/bus/pci/devices/0002:01:00.0/remove ] && echo 1 > /sys/bus/pci/devices/0002:01:00.0/remove
+	modprobe -r mhi_pci_generic 2>/dev/null
+	ok "stopped (a reboot fully resets the link)"
+	;;
+enable)
+	[ -d $FW ] || bad "run 'kebab-modem install' first"
+	rm -f $KS
+	systemctl enable kebab-pcie2-no-runtime-pm tqftpserv-sdx55 mhi-efs-sync
+	ok "modem starts at next boot. Undo: kebab-modem disable"
+	;;
+disable)
+	systemctl disable kebab-pcie2-no-runtime-pm tqftpserv-sdx55 mhi-efs-sync kebab-uim-provision 2>/dev/null
+	cp /usr/local/share/kebab/modem/sdx55-killswitch.conf $KS
+	ok "back to manual start"
+	;;
+mountfw) mountfw ;;
+*) sed -n 2,13p "$0"; exit 1 ;;
+esac

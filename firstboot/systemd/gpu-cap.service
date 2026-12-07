@@ -1,0 +1,11 @@
+[Unit]
+Description=Cap the Adreno 650 clock
+After=multi-user.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/gpu-cap
+ExecStart=/usr/local/bin/gpu-cap.sh
+
+[Install]
+WantedBy=multi-user.target

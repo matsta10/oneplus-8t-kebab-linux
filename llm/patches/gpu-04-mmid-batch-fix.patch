@@ -1,0 +1,237 @@
+diff -ru a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-05 22:22:02.990265761 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-05 22:22:03.000265592 +0000
+@@ -3176,6 +3176,18 @@
+                 create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, rsgs > 0, rsgs);
+             }
+         };
++        // Adreno: MUL_MAT_ID read straight from the repacked q4_0 slabs (MmTypeA 254), keyed as type_a = GGML_TYPE_COUNT.
++        // Without it the whole expert tensor is dequantized to f16 per call (> maxStorageBufferRange for MoE models).
++        auto sg_create_quant_rp = [&](const std::vector<vk_tile_config>& tc_base, bool f16acc, const std::string& name,
++                                      size_t len, const void* data, uint32_t rsgs = 0, bool is_id = true) {
++            if (device->vendor_id != VK_VENDOR_ID_QUALCOMM) return;
++            auto tc = filter_tc(tc_base, GGML_TYPE_Q4_0, is_id);
++            if (tc.empty()) return;
++            spec_fn_t qs = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, 254u); };
++            create_mm_pipelines({GGML_TYPE_COUNT, GGML_TYPE_F32, is_id, f16acc}, tc, name + "_q4_0_rp", len, data,
++                                is_id ? sizeof(vk_mat_mat_id_push_constants) : sizeof(vk_mat_mat_push_constants),
++                                is_id ? mul_mat_id_param_count : 3, qs, false, rsgs > 0, rsgs);
++        };
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+         auto sg_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
+                                  const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc,
+@@ -3214,6 +3226,8 @@
+                 sg_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);
+                 sg_create_quant({type, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_quant_f32",        SPV_DOT2(matmul_quant_f32),        sizeof(vk_mat_mat_push_constants), 3);
+             }
++            sg_create_quant_rp(tc_mmq, true,  "matmul_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_quant_f32), 0, false);
++            sg_create_quant_rp(tc_mmq, false, "matmul_quant_f32",        SPV_DOT2(matmul_quant_f32),        0, false);
+     #define X_SG(TYPE, tstr) \
+             sg_create({TYPE, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_" #tstr "_f32_f16acc", SPV_DOT2_F16ACC(matmul_##tstr##_f32), sizeof(vk_mat_mat_push_constants), 3); \
+             sg_create({TYPE, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_" #tstr "_f32",        SPV_DOT2(matmul_##tstr##_f32),        sizeof(vk_mat_mat_push_constants), 3);
+@@ -3255,6 +3269,8 @@
+                     sg_create_quant({type, GGML_TYPE_F32, true, true},  tc_mmqid, "matmul_id_subgroup_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_subgroup_quant_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
+                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_subgroup_quant_f32",        SPV_DOT2(matmul_id_subgroup_quant_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
+                 }
++                sg_create_quant_rp(tc_mmqid, true,  "matmul_id_subgroup_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_subgroup_quant_f32), mul_mat_subgroup_size);
++                sg_create_quant_rp(tc_mmqid, false, "matmul_id_subgroup_quant_f32",        SPV_DOT2(matmul_id_subgroup_quant_f32),        mul_mat_subgroup_size);
+         #define X_SG_ID_SUB(TYPE, tstr) \
+                 sg_create({TYPE, GGML_TYPE_F32, true, true},  tc_mmqid, "matmul_id_subgroup_" #tstr "_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_subgroup_##tstr##_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size); \
+                 sg_create({TYPE, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_subgroup_" #tstr "_f32",        SPV_DOT2(matmul_id_subgroup_##tstr##_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count, mul_mat_subgroup_size);
+@@ -3294,6 +3310,8 @@
+                     sg_create_quant({type, GGML_TYPE_F32, true, true},  tc_mmqid, "matmul_id_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_quant_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                     sg_create_quant({type, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_quant_f32",        SPV_DOT2(matmul_id_quant_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+                 }
++                sg_create_quant_rp(tc_mmqid, true,  "matmul_id_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_quant_f32));
++                sg_create_quant_rp(tc_mmqid, false, "matmul_id_quant_f32",        SPV_DOT2(matmul_id_quant_f32));
+         #define X_SG_ID(TYPE, tstr) \
+                 sg_create({TYPE, GGML_TYPE_F32, true, true},  tc_mmqid, "matmul_id_" #tstr "_f32_f16acc", SPV_DOT2_F16ACC(matmul_id_##tstr##_f32), sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); \
+                 sg_create({TYPE, GGML_TYPE_F32, true, false}, tc_mmqid, "matmul_id_" #tstr "_f32",        SPV_DOT2(matmul_id_##tstr##_f32),        sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+@@ -4317,7 +4335,8 @@
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_count_equal_i32, "count_equal_i32", count_equal_i32_len, count_equal_i32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, { device->subgroup_size }, 1);
+ 
+-    if (device->subgroup_arithmetic && device->subgroup_vote && device->subgroup_require_full_support) {
++    // Turnip sg64: the subgroupExclusiveAdd prefix scan gives wrong tile offsets -> MUL_MAT_ID n>8 garbage/hangs
++    if (device->vendor_id != VK_VENDOR_ID_QUALCOMM && device->subgroup_arithmetic && device->subgroup_vote && device->subgroup_require_full_support) {
+         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_subgroup_len, count_experts_subgroup_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true, true);
+     } else {
+         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_len, count_experts_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
+@@ -5832,7 +5851,9 @@
+                 break;
+             case VK_VENDOR_ID_QUALCOMM:
+                 device->mul_mat_l[i] = false;
+-                device->mul_mat_m[i] = true;
++                // f32acc m tile faults the a650 (00E41005); dense matmuls use f32acc unless GGML_VK_QCOM_F16ACC=1
++                device->mul_mat_m[i] = getenv("GGML_VK_QCOM_F16ACC") && getenv("GGML_VK_QCOM_F16ACC")[0] == '1';
++
+                 device->mul_mat_s[i] = !device->coopmat_support;
+                 device->mul_mat_id_l[i] = false;
+                 device->mul_mat_id_m[i] = true;
+@@ -7194,9 +7215,15 @@
+     return false;
+ }
+ 
+-static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec acc_prec) {
++static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec acc_prec, bool mul_mat_id = false) {
+     if (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_BF16) return false;
+     if (src1_type == GGML_TYPE_Q8_1) return false;
++    // Adreno: f16 accumulation over long K (LFM2 ffn_down k=7168) drifts dense prefill (PPL 12.3 -> 15.3 at ub256).
++    // MUL_MAT_ID (k <= 2048 here) keeps f16acc: its f32acc m-tile variant faults the a650 (00E41005).
++    static const char * qc_acc = getenv("GGML_VK_QCOM_F16ACC");  // "1" = f16acc everywhere, "0" = nowhere
++    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
++        if (qc_acc ? qc_acc[0] == '0' : !mul_mat_id) return false;
++    }
+     const bool prec_allows_f16 = ggml_vk_prec_allows_f16acc(acc_prec);
+     if (src0_type == GGML_TYPE_F16) {
+         return prec_allows_f16 && ctx->device->fp16 && !(ctx->device->coopmat_support && !ctx->device->coopmat_acc_f16_support);
+@@ -7214,7 +7241,7 @@
+ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
+         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
+         bool mul_mat_id = false, bool stream_k = false) {
+-    bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
++    bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec, mul_mat_id);
+     vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k};
+     auto it = ctx->device->pipeline_matmul.find(key);
+     if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
+@@ -7646,19 +7673,24 @@
+ 
+     // repacked q4_0 is dequantized to f16 first, so pick B as for an f16 A
+     const bool src0_rp = ggml_vk_q4_0_is_rp(ctx->device, src0);
+-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0_rp ? f16_type : src0->type, src1, f16_type,
++    // repacked q4_0 read directly by the matmul_*_q4_0_rp pipelines (f32 B); the f16 dequant fallback hangs the a650 on Qwen3.5 prefill
++    const bool src0_rp_direct = src0_rp && !x_non_contig && src1->type == GGML_TYPE_F32 && ggml_vk_dim01_contiguous(src1) &&
++                                src0->ne[2] == 1 && src0->ne[3] == 1 &&
++                                ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_COUNT, GGML_TYPE_F32, ggml_prec_get_acc(dst)) != nullptr;
++    const ggml_type y_kernel_type = src0_rp_direct ? GGML_TYPE_F32 :
++                                    ggml_vk_mul_mat_b_type(ctx, src0_rp ? f16_type : src0->type, src1, f16_type,
+                                         ggml_prec_get_acc(dst), false, can_quantize_y && !src0_rp, prefer_f16_b && !src0_rp);
+ 
+     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
+     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
+     const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
+ 
+-    ggml_type mmp_type_a = src0->type;
++    ggml_type mmp_type_a = src0_rp_direct ? GGML_TYPE_COUNT : src0->type;
+     const ggml_type mmp_type_b = y_kernel_type;
+     const std::vector<vk_matmul_pipeline_pair> * mmp_map =
+         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+ 
+-    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig || src0_rp;
++    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig || (src0_rp && !src0_rp_direct);
+     const bool qy_needs_dequant = y_needs_reformat;
+ 
+     if (qx_needs_dequant) {
+@@ -8853,16 +8885,20 @@
+                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+ 
+     const bool src0_rp = ggml_vk_q4_0_is_rp(ctx->device, src0);
+-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0_rp ? f16_type : src0->type, src1, f16_type,
++    // repacked q4_0 read directly by the matmul_id_*_q4_0_rp pipelines (f32 B), else dequantized to f16 below
++    const bool src0_rp_direct = src0_rp && !x_non_contig && src1->type == GGML_TYPE_F32 && ggml_vk_dim01_contiguous(src1) &&
++                                ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_COUNT, GGML_TYPE_F32, ggml_prec_get_acc(dst), true) != nullptr;
++    const ggml_type y_kernel_type = src0_rp_direct ? GGML_TYPE_F32 :
++                                    ggml_vk_mul_mat_b_type(ctx, src0_rp ? f16_type : src0->type, src1, f16_type,
+                                         ggml_prec_get_acc(dst), true, can_quantize_y && !src0_rp, prefer_f16_b && !src0_rp);
+ 
+     const bool quantize_y   = y_kernel_type == GGML_TYPE_Q8_1;
+     const bool y_f32_kernel = y_kernel_type == GGML_TYPE_F32;
+ 
+     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
+-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true);
++        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0_rp_direct ? GGML_TYPE_COUNT : src0->type, y_kernel_type, ggml_prec_get_acc(dst), true);
+ 
+-    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig || src0_rp;
++    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig || (src0_rp && !src0_rp_direct);
+ 
+     if (qx_needs_dequant) {
+         // dequant src0 to f16
+@@ -17727,6 +17763,8 @@
+     if (const char * dis = getenv("GGML_VK_DISABLE_OPS")) {
+         const std::string s = std::string(",") + dis + ",";
+         if (s.find(std::string(",") + ggml_op_name(op->op) + ",") != std::string::npos) return false;
++        if (op->src[0] && s.find(std::string(",") + ggml_op_name(op->op) + ":" + ggml_type_name(op->src[0]->type) + ",") != std::string::npos) return false;  // e.g. MUL_MAT:f32
++        if (op->src[0] && s.find(std::string(",") + ggml_op_name(op->op) + ":" + ggml_type_name(op->src[0]->type) + ":" + std::to_string(op->src[0]->ne[0]) + "x" + std::to_string(op->src[0]->ne[1]) + ",") != std::string::npos) return false;  // e.g. MUL_MAT:q4_0:2048x512 (k x m)
+         if (op->op == GGML_OP_UNARY && s.find(std::string(",") + ggml_unary_op_name(ggml_get_unary_op(op)) + ",") != std::string::npos) return false;
+         if (op->op == GGML_OP_GLU && s.find(std::string(",") + ggml_glu_op_name(ggml_get_glu_op(op)) + ",") != std::string::npos) return false;
+     }
+diff -ru a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp	2026-12-05 22:22:03.007702446 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp	2026-12-05 22:22:03.013629105 +0000
+@@ -33,6 +33,8 @@
+ 
+ #ifdef MULMAT_QUANT
+ #include "ggml_type_ids.glsl"
++// Adreno repacked q4_0 (q4_0_repack.comp layout), MUL_MAT_ID only
++#define MM_TYPE_Q4_0_RP 254u
+ layout (constant_id = 12) const uint MmTypeA = 0;
+ #endif
+ 
+@@ -57,6 +59,7 @@
+     switch (MmTypeA) {
+     case GGML_TYPE_Q1_0:
+     case GGML_TYPE_Q4_0:
++    case MM_TYPE_Q4_0_RP:
+     case GGML_TYPE_Q4_1:
+     case GGML_TYPE_Q5_1:
+         return 8u;
+@@ -109,6 +112,8 @@
+ layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
+ // Packed16 aliases
+ layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
++layout (binding = 0) readonly buffer BUF_Q4_0_RP32  { uint data[];      } a_rp32;
++layout (binding = 0) readonly buffer BUF_Q4_0_RP16  { float16_t data[]; } a_rp16;
+ layout (binding = 0) readonly buffer BUF_Q5_0_P16   { block_q5_0_packed16 data[];   } a_q5_0_p16;
+ layout (binding = 0) readonly buffer BUF_Q8_0_P16   { block_q8_0_packed16 data[];   } a_q8_0_p16;
+ layout (binding = 0) readonly buffer BUF_Q3_K_P16   { block_q3_K_packed16 data[];   } a_q3_k_p16;
+diff -ru a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl	2026-12-05 22:22:03.019566694 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl	2026-12-05 22:22:03.025442355 +0000
+@@ -366,7 +366,32 @@
+                 store_a(col, row, FLOAT_TYPEV2(0.0f));
+             }
+ #else
+-    if (MmTypeA == GGML_TYPE_Q4_0) {
++    if (MmTypeA == MM_TYPE_Q4_0_RP) {
++        // same 8 values as the q4_0 branch below, read from the per-expert repacked slab:
++        // u32 nibble words at [(kb*4+g)*M + m] (word g = elements 8g..8g+7), f16 scales at [(K/8)*M*2 + kb*M + m]
++        const uint idx = pos_a + col * p.stride_a / 8 + row;
++        const uint k_pair = row * 2;
++        const uint s8 = p.stride_a / 8;
++        const uint bs8 = p.batch_stride_a / 8;
++        const uint slab = idx / bs8;
++        const uint k8 = (idx - slab * bs8) % s8;
++        const uint kb = k8 / 4;
++        const uint iqs = k8 & 3;
++        const uint m = min(idx_m, p.M - 1);  // ponytail: clamp, rows >= M are never stored to dst
++        const uint b16 = slab * bs8 * 9 / 4;  // 18 B per 32 elements = 9 halves per 32 = bs8*9/4 halves per slab
++        const uint b32 = b16 / 2;
++        const float d = float(a_rp16.data[b16 + (p.K / 8) * p.M * 2 + kb * p.M + m]);
++        const uint sh = (iqs & 1) * 16;
++        const uint w0 = a_rp32.data[b32 + (kb * 4 + iqs / 2) * p.M + m] >> sh;
++        const uint w1 = a_rp32.data[b32 + (kb * 4 + 2 + iqs / 2) * p.M + m] >> sh;
++        const vec4 v0 = (vec4(w0 & 0xF, (w0 >> 4) & 0xF, (w0 >> 8) & 0xF, (w0 >> 12) & 0xF) - 8.0f) * d;
++        const vec4 v1 = (vec4(w1 & 0xF, (w1 >> 4) & 0xF, (w1 >> 8) & 0xF, (w1 >> 12) & 0xF) - 8.0f) * d;
++
++        store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
++        store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
++        store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
++        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
++    } else if (MmTypeA == GGML_TYPE_Q4_0) {
+         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+         const uint k_pair = row * mm_load_vec_a() / 4;
+ 
+diff -ru a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp	2026-12-05 22:22:03.032265049 +0000
++++ b/tests/test-backend-ops.cpp	2026-12-05 22:22:03.040264913 +0000
+@@ -13892,6 +13892,10 @@
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
+     }
+ 
++    // Adreno: LFM2 prefill shapes (m, n, k)
++    for (int m : {512, 2048, 6144}) for (int n : {9, 64, 128, 256}) for (int k : {2048, 7168}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
++    }
+ #if 0
+     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
+     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.

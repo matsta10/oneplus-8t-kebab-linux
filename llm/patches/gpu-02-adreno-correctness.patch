@@ -1,0 +1,27 @@
+diff -ru a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp	2026-12-05 16:42:11
++++ b/ggml/src/ggml-backend.cpp	2026-12-05 16:42:13
+@@ -1369,7 +1369,7 @@
+     if (tensor->buffer || (tensor->view_src && tensor->view_src->buffer)) {
+         // since the tensor is pre-allocated, it cannot be moved to another backend
+         ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+-        GGML_ABORT("pre-allocated tensor (%s) in a buffer (%s) that cannot run the operation (%s)", tensor->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op));
++        GGML_ABORT("pre-allocated tensor (%s) in a buffer (%s) that cannot run the operation (%s) dst=%s src0=%s[%lld,%lld,%lld,%lld] src1=%s", tensor->name, ggml_backend_buffer_name(buffer), ggml_op_name(tensor->op), ggml_type_name(tensor->type), tensor->src[0]?ggml_type_name(tensor->src[0]->type):"-", tensor->src[0]?(long long)tensor->src[0]->ne[0]:0, tensor->src[0]?(long long)tensor->src[0]->ne[1]:0, tensor->src[0]?(long long)tensor->src[0]->ne[2]:0, tensor->src[0]?(long long)tensor->src[0]->ne[3]:0, tensor->src[1]?ggml_type_name(tensor->src[1]->type):"-");
+     }
+ 
+     // graph input
+diff -ru a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-05 16:42:09
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-05 16:42:11
+@@ -5180,6 +5180,11 @@
+         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
+         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
++        // Turnip/Adreno 6xx: integer-dot mul_mm/mmvq (q8_1 B) give wrong results (q4_0 n>=2 ERR~1 in
++        // test-backend-ops, also on Mesa main), which garbles prompt processing. Use the float paths instead.
++        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && !getenv("GGML_VK_FORCE_INTEGER_DOT_PRODUCT")) {
++            device->integer_dot_product = false;
++        }
+ 
+         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
+ 

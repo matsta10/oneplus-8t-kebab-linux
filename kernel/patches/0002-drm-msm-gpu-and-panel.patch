@@ -1,0 +1,609 @@
+Subject: [PATCH 2/6] drm/msm: a650 GMU/HFI fixes, ACV bcms, gem locking, DSI PLL, amb655x panel
+
+Armada/ROCKNIX SM8250 GPU fixes (GMU/HFI irq, bounded coredump wait, FW init
+timeout), a650 SH0/MC0/ACV bcms, msm_gem lock order, Nura DSI 7nm PLL fixes and
+fbdev VIRTFB flag, and the amb655x prepare/unprepare change from lemonades-linux.
+
+Origins: armada-os/armada 0505, 0620-0624; darknagel/oneplus-instantnoodlep-nura-unofficial
+0072, 0077, 0078; minhtritt1996/lemonades-linux (amb655x).
+---
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+index 3e6f409d1..a65474510 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -1010,6 +1010,17 @@ static const struct adreno_info a6xx_gpus[] = {
+ 			.gbif_cx = a640_gbif,
+ 			.gmu_cgc_mode = 0x00020202,
+ 			.prim_fifo_threshold = 0x00300200,
++			/* v5 optional: GMU DDR/NoC votes + ACV perfmode (same BCMs as a623/a690) */
++			.bcms = (const struct a6xx_bcm[]) {
++				{ .name = "SH0", .buswidth = 16 },
++				{ .name = "MC0", .buswidth = 4 },
++				{
++					.name = "ACV",
++					.fixed = true,
++					.perfmode = BIT(3),
++				},
++				{ /* sentinel */ },
++			},
+ 		},
+ 		.speedbins = ADRENO_SPEEDBINS(
+ 			{ 0, 0 },
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index 2e5d7b53a..7529a75d1 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -64,7 +64,13 @@ static irqreturn_t a6xx_hfi_irq(int irq, void *data)
+ 	struct a6xx_gmu *gmu = data;
+ 	u32 status;
+ 
+-	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
++	/*
++	 * Only clear what this handler deals with: the HFI response (MSGQ) and
++	 * OOB ack bits are polled for, and clearing them here loses the GMU's
++	 * answer to whoever is waiting for it.
++	 */
++	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO) &
++		 A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT;
+ 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
+ 
+ 	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
+@@ -320,7 +326,7 @@ static int a6xx_gmu_start(struct a6xx_gmu *gmu)
+ 	gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 0);
+ 
+ 	ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_CM3_FW_INIT_RESULT, val,
+-		(val & mask) == reset_val, 100, 10000);
++		(val & mask) == reset_val, 100, 100000);
+ 
+ 	if (ret)
+ 		DRM_DEV_ERROR(gmu->dev, "GMU firmware initialization timed out\n");
+@@ -437,9 +443,13 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
+ 
+ 		/* We may timeout because the GMU is temporarily wedged from
+ 		 * pending faults from the GPU and we are taking a devcoredump.
+-		 * Wait until the MMU is resumed and try again.
++		 * Wait until the MMU is resumed and try again, but not for
++		 * ever: the devcoredump takes gpu->lock, which our caller may
++		 * hold (recover_worker), and both would wait on each other.
+ 		 */
+-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
++		if (!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
++						 msecs_to_jiffies(2000)))
++			break;
+ 	} while (true);
+ 
+ 	if (ret)
+@@ -1336,6 +1346,9 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
+ 	/* Set the bus quota to a reasonable value for boot */
+ 	a6xx_gmu_set_initial_bw(gpu, gmu);
+ 
++	/* The mask resets to 0 with the GMU: keep HFI replies off the irq line */
++	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~0);
++
+ 	/* Enable the GMU interrupt */
+ 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, ~0);
+ 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK, ~A6XX_GMU_IRQ_MASK);
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+index 186a73c0b..2c07b3b0f 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+@@ -127,9 +127,13 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
+ 
+ 		/* We may timeout because the GMU is temporarily wedged from
+ 		 * pending faults from the GPU and we are taking a devcoredump.
+-		 * Wait until the MMU is resumed and try again.
++		 * Wait until the MMU is resumed and try again, but not for
++		 * ever: the devcoredump takes gpu->lock, which our caller may
++		 * hold (recover_worker), and both would wait on each other.
+ 		 */
+-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
++		if (!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
++						 msecs_to_jiffies(2000)))
++			break;
+ 	} while (true);
+ 
+ 	if (ret) {
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 984a66085..598f5abae 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -413,7 +413,8 @@ static void dsi_pll_disable_pll_bias(struct dsi_pll_7nm *pll)
+ 	} /* else: == 0 */
+ 
+ 	data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+-	data &= ~DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
++	data &= ~(DSI_7nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
++		  DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB);
+ 	writel(0, pll->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+ 	writel(data, pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+ 	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+@@ -430,7 +431,8 @@ static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll)
+ 	WARN_ON(pll->pll_enable_cnt == INT_MAX);
+ 
+ 	data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+-	data |= DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
++	data |= DSI_7nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
++		DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+ 	writel(data, pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+ 
+ 	writel(0xc0, pll->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+@@ -532,7 +534,17 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
+ 	if (pll_7nm->slave)
+ 		writel(0x1, pll_7nm->slave->phy->base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);
+ 
++	return 0;
++
+ error:
++	/* A failed prepare is not followed by unprepare in the clock core. */
++	writel(0, pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
++	if (pll_7nm->slave)
++		dsi_pll_disable_pll_bias(pll_7nm->slave);
++	dsi_pll_disable_pll_bias(pll_7nm);
++	/* Flush the PLL stop and power-down writes before returning failure. */
++	wmb();
++
+ 	return rc;
+ }
+ 
+@@ -953,6 +965,8 @@ static void dsi_phy_hw_v4_0_lane_settings(struct msm_dsi_phy *phy)
+ 	}
+ }
+ 
++static void dsi_7nm_phy_disable(struct msm_dsi_phy *phy);
++
+ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 			      struct msm_dsi_phy_clk_request *clk_req)
+ {
+@@ -1084,6 +1098,9 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 		glbl_rescode_bot_ctrl = 0x3c;
+ 	}
+ 
++	/* Keep the digital block powered while the PHY owns the lanes. */
++	dsi_pll_enable_pll_bias(to_pll_7nm(phy->vco_hw));
++
+ 	/* de-assert digital and pll power down */
+ 	data = DSI_7nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
+ 	       DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+@@ -1140,6 +1157,7 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 	if (ret) {
+ 		DRM_DEV_ERROR(&phy->pdev->dev, "%s: set pll usecase failed, %d\n",
+ 			__func__, ret);
++		dsi_7nm_phy_disable(phy);
+ 		return ret;
+ 	}
+ 
+@@ -1227,6 +1245,8 @@ static void dsi_7nm_phy_disable(struct msm_dsi_phy *phy)
+ 	writel(data, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+ 	writel(0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL0);
+ 
++	dsi_pll_disable_pll_bias(to_pll_7nm(phy->vco_hw));
++
+ 	/* Turn off all PHY blocks */
+ 	writel(0x00, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+ 
+diff --git a/drivers/gpu/drm/msm/msm_fbdev.c b/drivers/gpu/drm/msm/msm_fbdev.c
+index fd19995b1..d05234bdd 100644
+--- a/drivers/gpu/drm/msm/msm_fbdev.c
++++ b/drivers/gpu/drm/msm/msm_fbdev.c
+@@ -132,6 +132,7 @@ int msm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
+ 	helper->fb = fb;
+ 
+ 	fbi->fbops = &msm_fb_ops;
++	fbi->flags |= FBINFO_VIRTFB; /* GEM buffer mapped into system memory */
+ 
+ 	drm_fb_helper_fill_info(fbi, helper, sizes);
+ 
+diff --git a/drivers/gpu/drm/msm/msm_gem.c b/drivers/gpu/drm/msm/msm_gem.c
+index efd3d3c9a..a0a71e11c 100644
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -53,25 +53,29 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
+ {
+ 	struct msm_context *ctx = file->driver_priv;
+ 	struct drm_exec exec;
++	int ret = 0;
+ 
+ 	update_ctx_mem(file, -obj->size);
+-	msm_gem_vma_put(obj);
+ 
+ 	/*
+ 	 * If VM isn't created yet, nothing to cleanup.  And in fact calling
+ 	 * put_iova_spaces() with vm=NULL would be bad, in that it will tear-
+ 	 * down the mappings of shared buffers in other contexts.
+ 	 */
+-	if (!ctx->vm)
++	if (!ctx->vm) {
++		msm_gem_vma_put(obj);
+ 		return;
++	}
+ 
+ 	/*
+ 	 * VM_BIND does not depend on implicit teardown of VMAs on handle
+ 	 * close, but instead on implicit teardown of the VM when the device
+ 	 * is closed (see msm_gem_vm_close())
+ 	 */
+-	if (msm_context_is_vmbind(ctx))
++	if (msm_context_is_vmbind(ctx)) {
++		msm_gem_vma_put(obj);
+ 		return;
++	}
+ 
+ 	/*
+ 	 * TODO we might need to kick this to a queue to avoid blocking
+@@ -80,9 +84,58 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
+ 	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
+ 			      MAX_SCHEDULE_TIMEOUT);
+ 
+-	msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
+-	put_iova_spaces(obj, ctx->vm, true, "close");
++	/*
++	 * Merge the KMS-VM teardown (if vma_ref hits 0) with the user-VM
++	 * teardown into ONE combined lock window.  This eliminates the gap
++	 * between two separate lock acquisitions that allowed a concurrent
++	 * msm_gem_vma_put() caller to enter drm_gpuvm_bo_find() while
++	 * kms_vm_bo was being list_del()'d (list.next = LIST_POISON1).
++	 */
++#ifdef CONFIG_DRM_MSM_KMS
++	{
++		struct msm_drm_private *priv = obj->dev->dev_private;
++		bool do_kms = priv->kms &&
++			!atomic_dec_return(&to_msm_bo(obj)->vma_ref);
++
++		drm_exec_init(&exec, 0, do_kms ? 3 : 2);
++		drm_exec_until_all_locked (&exec) {
++			ret = drm_exec_lock_obj(&exec,
++						drm_gpuvm_resv_obj(ctx->vm));
++			if (!ret && do_kms)
++				ret = drm_exec_lock_obj(
++					&exec,
++					drm_gpuvm_resv_obj(priv->kms->vm));
++			if (!ret &&
++			    obj->resv != drm_gpuvm_resv(ctx->vm) &&
++			    (!do_kms ||
++			     obj->resv != drm_gpuvm_resv(priv->kms->vm)))
++				ret = drm_exec_lock_obj(&exec, obj);
++			drm_exec_retry_on_contention(&exec);
++			if (GEM_WARN_ON(ret))
++				break;
++		}
++		if (!ret) {
++			if (do_kms)
++				put_iova_spaces(obj, priv->kms->vm, true,
++						"close-kms");
++			put_iova_spaces(obj, ctx->vm, true, "close");
++		} else {
++			WARN(1,
++			     "msm_gem_close: lock failed (%d), skipping IOVA teardown\n",
++			     ret);
++		}
++		drm_exec_fini(&exec);
++	}
++#else
++	atomic_dec(&to_msm_bo(obj)->vma_ref);
++	ret = msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
++	if (!ret)
++		put_iova_spaces(obj, ctx->vm, true, "close");
++	else
++		WARN(1, "msm_gem_close: lock failed (%d), skipping IOVA teardown\n",
++		     ret);
+ 	drm_exec_fini(&exec);     /* drop locks */
++#endif
+ }
+ 
+ /*
+@@ -106,9 +159,47 @@ void msm_gem_vma_put(struct drm_gem_object *obj)
+ 
+ #ifdef CONFIG_DRM_MSM_KMS
+ 	struct drm_exec exec;
++	struct drm_gpuvm_bo *vm_bo;
++	int ret;
+ 
+-	msm_gem_lock_vm_and_obj(&exec, obj, priv->kms->vm);
+-	put_iova_spaces(obj, priv->kms->vm, true, "vma_put");
++	/*
++	 * drm_gpuvm_bo_find() walks obj->gpuva.list, which another thread can
++	 * modify via put_iova_spaces() during handle close.  Take obj->resv
++	 * and every VM resv for this BO (as in msm_gem_free_object()) so KMS
++	 * teardown cannot race with user-VM teardown in msm_gem_close().
++	 */
++	drm_exec_init(&exec, 0, 0);
++	drm_exec_until_all_locked (&exec) {
++		/*
++		 * Always lock obj first: gpuva.list is keyed on obj->resv.
++		 * When obj->resv == kms resv this is the only lock we need.
++		 */
++		ret = drm_exec_lock_obj(&exec, obj);
++		if (!ret && obj->resv != drm_gpuvm_resv(priv->kms->vm))
++			ret = drm_exec_lock_obj(&exec,
++						drm_gpuvm_resv_obj(priv->kms->vm));
++		if (!ret) {
++			drm_gem_for_each_gpuvm_bo(vm_bo, obj) {
++				struct dma_resv *resv = drm_gpuvm_resv(vm_bo->vm);
++
++				if (resv == obj->resv ||
++				    resv == drm_gpuvm_resv(priv->kms->vm))
++					continue;
++				ret = drm_exec_lock_obj(&exec,
++							drm_gpuvm_resv_obj(vm_bo->vm));
++				if (ret)
++					break;
++			}
++		}
++		drm_exec_retry_on_contention(&exec);
++		if (GEM_WARN_ON(ret))
++			break;
++	}
++	if (!ret)
++		put_iova_spaces(obj, priv->kms->vm, true, "vma_put");
++	else
++		WARN(1, "msm_gem_vma_put: lock failed (%d), skipping IOVA teardown\n",
++		     ret);
+ 	drm_exec_fini(&exec);     /* drop locks */
+ #endif
+ }
+@@ -411,26 +502,109 @@ static void
+ put_iova_spaces(struct drm_gem_object *obj, struct drm_gpuvm *vm,
+ 		bool close, const char *reason)
+ {
+-	struct drm_gpuvm_bo *vm_bo, *tmp;
++	struct drm_gpuvm_bo *vm_bo, **vm_bos = NULL;
++	struct drm_gpuva *vma, **vas;
++	unsigned int i, n, match, j, nv;
+ 
+ 	msm_gem_assert_locked(obj);
+ 
+-	drm_gem_for_each_gpuvm_bo_safe (vm_bo, tmp, obj) {
+-		struct drm_gpuva *vma, *vmatmp;
++	/*
++	 * Single-VM teardown (handle close, unpin, etc.): look up the vm_bo
++	 * directly instead of walking obj->gpuva.list. That list can still be
++	 * walked for purge/evict/free (vm == NULL) where every VM must be hit.
++	 */
++	if (vm) {
++		struct drm_gpuvm_bo *candidate;
++
++		vm_bo = NULL;
++		drm_gem_for_each_gpuvm_bo(candidate, obj) {
++			if (candidate->vm == vm) {
++				vm_bo = drm_gpuvm_bo_get(candidate);
++				break;
++			}
++		}
++		if (!vm_bo)
++			return;
++
++		nv = 0;
++		drm_gpuvm_bo_for_each_va(vma, vm_bo)
++			nv++;
++		if (!nv) {
++			drm_gpuvm_bo_put(vm_bo);
++			return;
++		}
+ 
+-		if (vm && vm_bo->vm != vm)
+-			continue;
++		vas = kmalloc_array(nv, sizeof(*vas), GFP_KERNEL);
++		if (!vas) {
++			WARN(1, "msm: put_iova_spaces vma OOM (nv=%u)\n", nv);
++			drm_gpuvm_bo_put(vm_bo);
++			return;
++		}
+ 
+-		drm_gpuvm_bo_get(vm_bo);
++		j = 0;
++		drm_gpuvm_bo_for_each_va(vma, vm_bo)
++			vas[j++] = vma;
+ 
+-		drm_gpuvm_bo_for_each_va_safe (vma, vmatmp, vm_bo) {
+-			msm_gem_vma_unmap(vma, reason);
++		for (j = 0; j < nv; j++) {
++			msm_gem_vma_unmap(vas[j], reason);
+ 			if (close)
+-				msm_gem_vma_close(vma);
++				msm_gem_vma_close(vas[j]);
+ 		}
++		kfree(vas);
++		drm_gpuvm_bo_put(vm_bo);
++		return;
++	}
++
++	match = 0;
++	drm_gem_for_each_gpuvm_bo(vm_bo, obj)
++		match++;
++	if (!match)
++		return;
+ 
++	vm_bos = kmalloc_array(match, sizeof(*vm_bos), GFP_KERNEL);
++	if (!vm_bos) {
++		WARN(1, "msm: put_iova_spaces OOM (match=%u)\n", match);
++		return;
++	}
++
++	n = 0;
++	drm_gem_for_each_gpuvm_bo(vm_bo, obj)
++		vm_bos[n++] = drm_gpuvm_bo_get(vm_bo);
++	GEM_WARN_ON(n != match);
++
++	for (i = 0; i < n; i++) {
++		vm_bo = vm_bos[i];
++
++		nv = 0;
++		drm_gpuvm_bo_for_each_va(vma, vm_bo)
++			nv++;
++		if (!nv) {
++			drm_gpuvm_bo_put(vm_bo);
++			continue;
++		}
++
++		vas = kmalloc_array(nv, sizeof(*vas), GFP_KERNEL);
++		if (!vas) {
++			WARN(1, "msm: put_iova_spaces vma snapshot OOM (nv=%u)\n", nv);
++			drm_gpuvm_bo_put(vm_bo);
++			continue;
++		}
++
++		j = 0;
++		drm_gpuvm_bo_for_each_va(vma, vm_bo)
++			vas[j++] = vma;
++		GEM_WARN_ON(j != nv);
++
++		for (j = 0; j < nv; j++) {
++			msm_gem_vma_unmap(vas[j], reason);
++			if (close)
++				msm_gem_vma_close(vas[j]);
++		}
++		kfree(vas);
+ 		drm_gpuvm_bo_put(vm_bo);
+ 	}
++
++	kfree(vm_bos);
+ }
+ 
+ static struct drm_gpuva *get_vma_locked(struct drm_gem_object *obj,
+@@ -559,8 +733,10 @@ int msm_gem_get_and_pin_iova_range(struct drm_gem_object *obj,
+ 	struct drm_exec exec;
+ 	int ret;
+ 
+-	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+-	ret = get_and_pin_iova_range_locked(obj, vm, iova, range_start, range_end);
++	ret = msm_gem_lock_vm_and_obj(&exec, obj, vm);
++	if (!ret)
++		ret = get_and_pin_iova_range_locked(obj, vm, iova, range_start,
++						    range_end);
+ 	drm_exec_fini(&exec);     /* drop locks */
+ 
+ 	return ret;
+@@ -582,14 +758,16 @@ int msm_gem_get_iova(struct drm_gem_object *obj, struct drm_gpuvm *vm,
+ {
+ 	struct drm_gpuva *vma;
+ 	struct drm_exec exec;
+-	int ret = 0;
++	int ret;
+ 
+-	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+-	vma = get_vma_locked(obj, vm, 0, U64_MAX);
+-	if (IS_ERR(vma)) {
+-		ret = PTR_ERR(vma);
+-	} else {
+-		*iova = vma->va.addr;
++	ret = msm_gem_lock_vm_and_obj(&exec, obj, vm);
++	if (!ret) {
++		vma = get_vma_locked(obj, vm, 0, U64_MAX);
++		if (IS_ERR(vma)) {
++			ret = PTR_ERR(vma);
++		} else {
++			*iova = vma->va.addr;
++		}
+ 	}
+ 	drm_exec_fini(&exec);     /* drop locks */
+ 
+@@ -623,17 +801,20 @@ int msm_gem_set_iova(struct drm_gem_object *obj,
+ 	struct drm_exec exec;
+ 	int ret = 0;
+ 
+-	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+-	if (!iova) {
+-		ret = clear_iova(obj, vm);
+-	} else {
+-		struct drm_gpuva *vma;
+-		vma = get_vma_locked(obj, vm, iova, iova + obj->size);
+-		if (IS_ERR(vma)) {
+-			ret = PTR_ERR(vma);
+-		} else if (GEM_WARN_ON(vma->va.addr != iova)) {
+-			clear_iova(obj, vm);
+-			ret = -EBUSY;
++	ret = msm_gem_lock_vm_and_obj(&exec, obj, vm);
++	if (!ret) {
++		if (!iova) {
++			ret = clear_iova(obj, vm);
++		} else {
++			struct drm_gpuva *vma;
++
++			vma = get_vma_locked(obj, vm, iova, iova + obj->size);
++			if (IS_ERR(vma)) {
++				ret = PTR_ERR(vma);
++			} else if (GEM_WARN_ON(vma->va.addr != iova)) {
++				clear_iova(obj, vm);
++				ret = -EBUSY;
++			}
+ 		}
+ 	}
+ 	drm_exec_fini(&exec);     /* drop locks */
+@@ -661,14 +842,18 @@ void msm_gem_unpin_iova(struct drm_gem_object *obj, struct drm_gpuvm *vm)
+ {
+ 	struct drm_gpuva *vma;
+ 	struct drm_exec exec;
++	int ret;
+ 
+-	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+-	vma = lookup_vma(obj, vm);
+-	if (vma) {
+-		msm_gem_unpin_locked(obj);
++	ret = msm_gem_lock_vm_and_obj(&exec, obj, vm);
++	if (!ret) {
++		vma = lookup_vma(obj, vm);
++		if (vma)
++			msm_gem_unpin_locked(obj);
++		if (!is_kms_vm(vm))
++			put_iova_spaces(obj, vm, true, "close");
++	} else {
++		WARN(1, "msm_gem_unpin_iova: lock failed (%d)\n", ret);
+ 	}
+-	if (!is_kms_vm(vm))
+-		put_iova_spaces(obj, vm, true, "close");
+ 	drm_exec_fini(&exec);     /* drop locks */
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/msm_gem_prime.c b/drivers/gpu/drm/msm/msm_gem_prime.c
+index 036d34c67..12ae6ef16 100644
+--- a/drivers/gpu/drm/msm/msm_gem_prime.c
++++ b/drivers/gpu/drm/msm/msm_gem_prime.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/dma-buf.h>
++#include <linux/dma-resv.h>
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/drm_prime.h>
+@@ -47,6 +48,9 @@ static void msm_gem_dmabuf_release(struct dma_buf *dma_buf)
+ {
+ 	struct drm_gem_object *obj = dma_buf->priv;
+ 
++	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
++			      MAX_SCHEDULE_TIMEOUT);
++
+ 	msm_gem_vma_put(obj);
+ 	drm_gem_dmabuf_release(dma_buf);
+ }
+diff --git a/drivers/gpu/drm/panel/panel-samsung-amb655x.c b/drivers/gpu/drm/panel/panel-samsung-amb655x.c
+index c42f6d259..4250c217b 100644
+--- a/drivers/gpu/drm/panel/panel-samsung-amb655x.c
++++ b/drivers/gpu/drm/panel/panel-samsung-amb655x.c
+@@ -211,7 +211,10 @@ static int amb655x_off(struct amb655x *ctx)
+ 	mipi_dsi_msleep(&dsi_ctx, 20);
+ 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+ 	mipi_dsi_msleep(&dsi_ctx, 20);
+-	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
++	/*
++	 * v8 (lemonades 0002): never send DCS sleep-in (0x10) to the amb655x: it
++	 * drops the panel's DSC/vendor setup and the on-sequence cannot restore it.
++	 */
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
+ 	mipi_dsi_msleep(&dsi_ctx, 150);
+ 
+@@ -232,8 +235,14 @@ static int amb655x_prepare(struct drm_panel *panel)
+ 	}
+ 
+ 	amb655x_reset(ctx);
++	msleep(50);	/* v8 (lemonades 0002): let DSC/regulators settle */
+ 
+ 	ret = amb655x_on(ctx);
++	if (ret < 0) {
++		msleep(30);
++		amb655x_reset(ctx);
++		ret = amb655x_on(ctx);
++	}
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to initialize panel: %d\n", ret);
+ 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);

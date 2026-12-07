@@ -1,0 +1,19 @@
+[Unit]
+Description=SDX55 remote filesystem (tqftpserv built for QRTR instance 3)
+# The PCIe SDX55 looks up QRTR instance 3; upstream tqftpserv publishes 1.
+# tqftpserv resolves /readonly/firmware/image/* next to the remoteproc firmware
+# (qcom/sm8250/OnePlus/kebab/), so modem_pr must be linked there or the MCFG
+# files are rejected and the modem reports no bands.
+After=systemd-udevd.service qrtr-ns.service
+Wants=systemd-udevd.service
+Conflicts=tqftpserv.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/kebab-modem mountfw
+ExecStart=/usr/local/bin/tqftpserv-sdx55
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

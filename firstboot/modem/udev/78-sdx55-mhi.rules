@@ -1,0 +1,7 @@
+# v8 (plan 3.4): never let ModemManager probe any wwan port (EFS probe = ERRFATAL in ~2 s);
+# MM talks QMI over QRTR node 3 and uses mhi_net for data.
+ACTION!="add|change|move|bind", GOTO="sdx55_end"
+SUBSYSTEM=="wwan", ENV{ID_MM_PORT_IGNORE}="1"
+SUBSYSTEM=="net", KERNEL=="mhi_swip*", ENV{ID_MM_PORT_IGNORE}="1"
+SUBSYSTEM=="net", KERNEL=="mhi_hwip*", ATTR{mtu}="1500"
+LABEL="sdx55_end"

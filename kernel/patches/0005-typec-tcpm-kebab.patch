@@ -1,0 +1,399 @@
+Subject: [PATCH 5/6] usb: typec: qcom/tcpm: PD on kebab, PR_SWAP fixes, stuck source port poll
+
+Nura 0094/0097/0098 (CC mode, PR_SWAP callback, hold orientation), work cancel
+on stop, and a 500 ms CC-attach poll while sourcing VBUS from an external
+regulator so TCPM notices the unplug.
+
+Origins: darknagel/oneplus-instantnoodlep-nura-unofficial 0094, 0097, 0098.
+---
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+index e6b28648f..1c8ebef1f 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+@@ -543,6 +543,8 @@ static void qcom_pmic_typec_pdphy_stop(struct pmic_typec *tcpm)
+ 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
+ 		disable_irq(pmic_typec_pdphy->irq_data[i].irq);
+ 
++	cancel_work_sync(&pmic_typec_pdphy->reset_work); /* v7.2: from qcom-next */
++
+ 	qcom_pmic_typec_pdphy_reset_on(pmic_typec_pdphy);
+ 
+ 	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index bf985efe1..c7964dea1 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -174,11 +174,15 @@ struct pmic_typec_port {
+ 
+ 	struct regulator		*vdd_vbus;
+ 	bool				vbus_enabled;
++	bool				external_vbus;
++	bool				power_role_swap;
++	bool				vbus_off_pending;
+ 	struct mutex			vbus_lock;		/* VBUS state serialization */
+ 
+ 	int				cc;
+ 	bool				debouncing_cc;
+ 	struct delayed_work		cc_debounce_dwork;
++	struct delayed_work		src_detach_dwork;	/* v7.3, see below */
+ 
+ 	spinlock_t			lock;	/* Register atomicity */
+ };
+@@ -273,6 +277,32 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * v7.3: with an external VBUS source (kebab: MP2650 OTG boost) the PMIC never
++ * sees VSAFE5V on its own VBUS sense ("vbus vsafe5v fail" at attach), and on
++ * the 8T no CC/attach-detach IRQ arrived when the sink was unplugged: TCPM
++ * stayed in SRC_READY with VBUS on, and a charger plugged in later was never
++ * seen (only an unbind/bind of this driver recovered). While we source VBUS,
++ * poll the CC attach state and kick TCPM when the partner is gone.
++ * ponytail: 500 ms poll only while sourcing; drop it once the missing IRQ is
++ * understood.
++ */
++static void qcom_pmic_typec_port_src_detach(struct work_struct *work)
++{
++	struct pmic_typec_port *port =
++		container_of(work, struct pmic_typec_port, src_detach_dwork.work);
++	unsigned int misc;
++
++	if (!port->vbus_enabled)
++		return;
++	if (!regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc) &&
++	    !(misc & CC_ATTACHED)) {
++		dev_info(port->dev, "source partner gone (misc 0x%02x), notifying TCPM\n", misc);
++		tcpm_cc_change(port->tcpm_port);
++	}
++	schedule_delayed_work(&port->src_detach_dwork, msecs_to_jiffies(500));
++}
++
+ static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_port)
+ {
+ 	struct device *dev = pmic_typec_port->dev;
+@@ -290,34 +320,40 @@ static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_p
+ 	return !!(misc & TYPEC_VBUS_DETECT);
+ }
+ 
+-static int qcom_pmic_typec_port_vbus_toggle(struct pmic_typec_port *pmic_typec_port, bool on)
++static void qcom_pmic_typec_port_wait_vbus(struct pmic_typec_port *port, bool on)
+ {
++	u32 val = on ? TYPEC_SM_VBUS_VSAFE5V : TYPEC_SM_VBUS_VSAFE0V;
+ 	u32 sm_stat;
+-	u32 val;
+ 	int ret;
+ 
+-	if (on) {
+-		ret = regulator_enable(pmic_typec_port->vdd_vbus);
+-		if (ret)
+-			return ret;
+-
+-		val = TYPEC_SM_VBUS_VSAFE5V;
+-	} else {
+-		ret = regulator_disable(pmic_typec_port->vdd_vbus);
+-		if (ret)
+-			return ret;
++	ret = regmap_read_poll_timeout(port->regmap, port->base + TYPEC_SM_STATUS_REG,
++				       sm_stat, sm_stat & val, 100, 250000);
++	if (ret)
++		dev_warn(port->dev, "vbus vsafe%dv fail\n", on ? 5 : 0);
++}
+ 
+-		val = TYPEC_SM_VBUS_VSAFE0V;
+-	}
++static int qcom_pmic_typec_port_vbus_toggle(struct pmic_typec_port *port, bool on)
++{
++	int ret;
+ 
+-	/* Poll waiting for transition to required vSafe5V or vSafe0V */
+-	ret = regmap_read_poll_timeout(pmic_typec_port->regmap,
+-				       pmic_typec_port->base + TYPEC_SM_STATUS_REG,
+-				       sm_stat, sm_stat & val,
+-				       100, 250000);
++	ret = on ? regulator_enable(port->vdd_vbus) : regulator_disable(port->vdd_vbus);
+ 	if (ret)
+-		dev_warn(pmic_typec_port->dev, "vbus vsafe%dv fail\n", on ? 5 : 0);
++		return ret;
++
++	port->vbus_off_pending = false;
++	/*
++	 * With an external VBUS switch, the PMIC can retain its source-state
++	 * VSAFE indication until Rp is removed. During PR_SWAP, check VSAFE0V
++	 * after applying Rd (or opening CC during recovery), before PS_RDY.
++	 */
++	if (!on && port->external_vbus && port->power_role_swap &&
++	    (port->cc == TYPEC_CC_RP_DEF || port->cc == TYPEC_CC_RP_1_5 ||
++	     port->cc == TYPEC_CC_RP_3_0)) {
++		port->vbus_off_pending = true;
++		return 0;
++	}
+ 
++	qcom_pmic_typec_port_wait_vbus(port, on);
+ 	return 0;
+ }
+ 
+@@ -350,6 +386,8 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
+ 
+ 	pmic_typec_port->vbus_enabled = on;
+ 	tcpm_vbus_change(tcpm->tcpm_port);
++	if (on && pmic_typec_port->external_vbus)
++		schedule_delayed_work(&pmic_typec_port->src_detach_dwork, msecs_to_jiffies(500));
+ 
+ done:
+ 	dev_dbg(tcpm->dev, "set_vbus set: %d result %d\n", on, ret);
+@@ -461,8 +499,8 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	struct device *dev = pmic_typec_port->dev;
+-	unsigned int mode, currsrc;
+-	unsigned int misc;
++	unsigned int mode = 0, currsrc = 0;
++	unsigned int misc = 0;
+ 	unsigned long flags;
+ 	int ret;
+ 
+@@ -478,6 +516,7 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+ 
+ 	switch (cc) {
+ 	case TYPEC_CC_OPEN:
++		mode = TYPEC_DISABLE_CMD;
+ 		currsrc = TYPEC_SRC_RP_SEL_80UA;
+ 		break;
+ 	case TYPEC_CC_RP_DEF:
+@@ -507,6 +546,21 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+ 			goto done;
+ 	}
+ 
++	/* Apply Rp/Rd (or open CC), including changes during a power-role swap. */
++	ret = regmap_write(pmic_typec_port->regmap,
++			   pmic_typec_port->base + TYPEC_MODE_CFG_REG, mode);
++	if (ret)
++		goto done;
++
++	/* Let hardware detect the orientation of the next attachment. */
++	if (cc == TYPEC_CC_OPEN) {
++		ret = regmap_update_bits(pmic_typec_port->regmap,
++					 pmic_typec_port->base + TYPEC_CCOUT_CONTROL_REG,
++					 TYPEC_CCOUT_SRC, 0);
++		if (ret)
++			goto done;
++	}
++
+ 	pmic_typec_port->cc = cc;
+ 	qcom_pmic_set_cc_debounce(pmic_typec_port);
+ 	ret = 0;
+@@ -514,9 +568,19 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+ done:
+ 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+ 
++	if (!ret && (cc == TYPEC_CC_RD || cc == TYPEC_CC_OPEN)) {
++		mutex_lock(&pmic_typec_port->vbus_lock);
++		if (pmic_typec_port->vbus_off_pending && !pmic_typec_port->vbus_enabled) {
++			qcom_pmic_typec_port_wait_vbus(pmic_typec_port, false);
++			pmic_typec_port->vbus_off_pending = false;
++		}
++		mutex_unlock(&pmic_typec_port->vbus_lock);
++	}
++
+ 	dev_dbg(dev, "set_cc: currsrc=%x %s mode %s debounce %d attached %d cc=%s\n",
+ 		currsrc, rp_sel_to_name(currsrc),
+-		mode == EN_SRC_ONLY ? "EN_SRC_ONLY" : "EN_SNK_ONLY",
++		mode == EN_SRC_ONLY ? "EN_SRC_ONLY" :
++		mode == EN_SNK_ONLY ? "EN_SNK_ONLY" : "DISABLED",
+ 		pmic_typec_port->debouncing_cc, !!(misc & CC_ATTACHED),
+ 		misc_to_cc(misc));
+ 
+@@ -526,10 +590,42 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+ static int qcom_pmic_typec_port_set_polarity(struct tcpc_dev *tcpc,
+ 					     enum typec_cc_polarity pol)
+ {
+-	/* Polarity is set separately by phy-qcom-qmp.c */
++	/* The USB/DP PHY controls orientation outside a PD power-role swap. */
+ 	return 0;
+ }
+ 
++static int qcom_pmic_typec_port_set_power_role_swap(struct tcpc_dev *tcpc,
++						 bool active,
++						 enum typec_cc_polarity pol)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct pmic_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int mask = TYPEC_CCOUT_SRC;
++	unsigned int value = 0;
++	unsigned long flags;
++	int ret;
++
++	/* Preserve the PD channel only while the CC terminations change. */
++	if (active) {
++		mask |= TYPEC_CCOUT_BUFFER_EN | TYPEC_CCOUT_VALUE;
++		value = TYPEC_CCOUT_BUFFER_EN | TYPEC_CCOUT_SRC;
++		if (pol == TYPEC_POLARITY_CC2)
++			value |= TYPEC_CCOUT_VALUE;
++	}
++
++	spin_lock_irqsave(&port->lock, flags);
++	ret = regmap_update_bits(port->regmap, port->base + TYPEC_CCOUT_CONTROL_REG,
++				 mask, value);
++	spin_unlock_irqrestore(&port->lock, flags);
++	if (!ret) {
++		mutex_lock(&port->vbus_lock);
++		port->power_role_swap = active;
++		mutex_unlock(&port->vbus_lock);
++	}
++
++	return ret;
++}
++
+ static int qcom_pmic_typec_port_set_vconn(struct tcpc_dev *tcpc, bool on)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+@@ -605,6 +701,12 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
+ 
+ 	qcom_pmic_set_cc_debounce(pmic_typec_port);
+ 
++	ret = regmap_update_bits(pmic_typec_port->regmap,
++				 pmic_typec_port->base + TYPEC_CCOUT_CONTROL_REG,
++				 TYPEC_CCOUT_SRC, 0);
++	if (ret)
++		goto done;
++
+ 	/* force it to toggle at least once */
+ 	ret = regmap_write(pmic_typec_port->regmap,
+ 			   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
+@@ -693,6 +795,9 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
+ 
+ 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
+ 		disable_irq(pmic_typec_port->irq_data[i].irq);
++
++	cancel_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork); /* v7.2: no work against a stopped port */
++	cancel_delayed_work_sync(&pmic_typec_port->src_detach_dwork); /* v7.3 */
+ }
+ 
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+@@ -728,6 +833,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 	pmic_typec_port->vdd_vbus = devm_of_regulator_get_optional(dev,
+ 								   to_of_node(connector),
+ 								   "vbus");
++	pmic_typec_port->external_vbus = !IS_ERR(pmic_typec_port->vdd_vbus);
+ 	if (pmic_typec_port->vdd_vbus == ERR_PTR(-ENODEV))
+ 		pmic_typec_port->vdd_vbus = devm_regulator_get(dev, "vdd-vbus");
+ 	if (IS_ERR(pmic_typec_port->vdd_vbus))
+@@ -739,6 +845,8 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 	pmic_typec_port->nr_irqs = res->nr_irqs;
+ 	pmic_typec_port->irq_data = irq_data;
+ 	spin_lock_init(&pmic_typec_port->lock);
++	INIT_DELAYED_WORK(&pmic_typec_port->src_detach_dwork,
++			  qcom_pmic_typec_port_src_detach);
+ 	INIT_DELAYED_WORK(&pmic_typec_port->cc_debounce_dwork,
+ 			  qcom_pmic_typec_port_cc_debounce);
+ 
+@@ -770,6 +878,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 	tcpm->tcpc.set_cc = qcom_pmic_typec_port_set_cc;
+ 	tcpm->tcpc.get_cc = qcom_pmic_typec_port_get_cc;
+ 	tcpm->tcpc.set_polarity = qcom_pmic_typec_port_set_polarity;
++	tcpm->tcpc.set_power_role_swap = qcom_pmic_typec_port_set_power_role_swap;
+ 	tcpm->tcpc.set_vconn = qcom_pmic_typec_port_set_vconn;
+ 	tcpm->tcpc.start_toggling = qcom_pmic_typec_port_start_toggling;
+ 
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 89eec20a2..6dea2e287 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -622,6 +622,7 @@ struct tcpm_port {
+ 	enum tcpm_ams ams;
+ 	enum tcpm_ams next_ams;
+ 	bool in_ams;
++	bool power_role_swap_active;
+ 
+ 	/* Auto vbus discharge status */
+ 	bool auto_vbus_discharge_enabled;
+@@ -1082,10 +1083,29 @@ static enum typec_cc_status tcpm_rp_cc(struct tcpm_port *port)
+ 	return TYPEC_CC_RP_DEF;
+ }
+ 
++static int tcpm_set_power_role_swap(struct tcpm_port *port, bool active)
++{
++	int ret;
++
++	if (!port->tcpc->set_power_role_swap || port->power_role_swap_active == active)
++		return 0;
++
++	ret = port->tcpc->set_power_role_swap(port->tcpc, active, port->polarity);
++	if (ret) {
++		tcpm_log_force(port, "Power-role swap control %d failed: %d", active, ret);
++		return ret;
++	}
++	port->power_role_swap_active = active;
++	return 0;
++}
++
+ static void tcpm_ams_finish(struct tcpm_port *port)
+ {
+ 	tcpm_log(port, "AMS %s finished", tcpm_ams_str[port->ams]);
+ 
++	/* A soft reset can replace the swap AMS; never leave the swap state held. */
++	tcpm_set_power_role_swap(port, false);
++
+ 	if (port->pd_capable && port->pwr_role == TYPEC_SOURCE) {
+ 		if (port->negotiated_rev >= PD_REV30)
+ 			tcpm_set_cc(port, SINK_TX_OK);
+@@ -4927,6 +4947,7 @@ static void tcpm_partner_source_caps_reset(struct tcpm_port *port)
+ 
+ static void tcpm_reset_port(struct tcpm_port *port)
+ {
++	tcpm_set_power_role_swap(port, false);
+ 	tcpm_enable_auto_vbus_discharge(port, false);
+ 	port->in_ams = false;
+ 	port->ams = NONE_AMS;
+@@ -5862,6 +5883,7 @@ static void run_state_machine(struct tcpm_port *port)
+ 		tcpm_ams_start(port, HARD_RESET);
+ 		break;
+ 	case HARD_RESET_START:
++		tcpm_set_power_role_swap(port, false);
+ 		port->sink_cap_done = false;
+ 		if (port->tcpc->enable_frs)
+ 			port->tcpc->enable_frs(port->tcpc, false);
+@@ -6095,6 +6117,10 @@ static void run_state_machine(struct tcpm_port *port)
+ 		tcpm_set_state(port, ready_state(port), 0);
+ 		break;
+ 	case PR_SWAP_START:
++		if (tcpm_set_power_role_swap(port, true)) {
++			tcpm_set_state(port, ERROR_RECOVERY, 0);
++			break;
++		}
+ 		tcpm_apply_rc(port);
+ 		if (port->pwr_role == TYPEC_SOURCE)
+ 			tcpm_set_state(port, PR_SWAP_SRC_SNK_TRANSITION_OFF,
+@@ -6842,6 +6868,7 @@ static void _tcpm_pd_vbus_vsafe0v(struct tcpm_port *port)
+ static void _tcpm_pd_hard_reset(struct tcpm_port *port)
+ {
+ 	tcpm_log_force(port, "Received hard reset");
++	tcpm_set_power_role_swap(port, false);
+ 	if (port->bist_request == BDO_MODE_TESTDATA && port->tcpc->set_bist_data)
+ 		port->tcpc->set_bist_data(port->tcpc, false);
+ 
+diff --git a/include/linux/usb/tcpm.h b/include/linux/usb/tcpm.h
+index 93079450b..776d684aa 100644
+--- a/include/linux/usb/tcpm.h
++++ b/include/linux/usb/tcpm.h
+@@ -78,6 +78,10 @@ enum tcpm_transmit_type {
+  *		with partner.
+  * @set_pd_rx:	Called to enable or disable reception of PD messages
+  * @set_roles:	Called to set power and data roles
++ * @set_power_role_swap:
++ *		Optional; prepare or finish a PD power-role swap. The polarity
++ *		identifies the active PD channel. A false argument also releases
++ *		any temporary state on reset or an aborted swap.
+  * @start_toggling:
+  *		Optional; if supported by hardware, called to start dual-role
+  *		toggling or single-role connection detection. Toggling stops
+@@ -152,6 +156,8 @@ struct tcpc_dev {
+ 	int (*set_pd_rx)(struct tcpc_dev *dev, bool on);
+ 	int (*set_roles)(struct tcpc_dev *dev, bool attached,
+ 			 enum typec_role role, enum typec_data_role data);
++	int (*set_power_role_swap)(struct tcpc_dev *dev, bool active,
++				   enum typec_cc_polarity polarity);
+ 	int (*start_toggling)(struct tcpc_dev *dev,
+ 			      enum typec_port_type port_type,
+ 			      enum typec_cc_status cc);

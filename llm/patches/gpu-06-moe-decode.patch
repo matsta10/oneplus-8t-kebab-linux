@@ -1,0 +1,317 @@
+diff -ruN a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-06 01:45:16.607286879 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-06 02:10:22.733853670 +0000
+@@ -3729,7 +3729,8 @@
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q1_0], "mul_mat_vec_id_q1_0_f32",       arr_dmmv_id_q1_0_f32_f32_len[reduc],    arr_dmmv_id_q1_0_f32_f32_data[reduc],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq}, 1, true, use_subgroups, force_subgroup_size);
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q2_0], "mul_mat_vec_id_q2_0_f32",       arr_dmmv_id_q2_0_f32_f32_len[reduc],    arr_dmmv_id_q2_0_f32_f32_data[reduc],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq}, 1, true, use_subgroups, force_subgroup_size);
+         if (w == DMMV_WG_SIZE_SUBGROUP) {
+-            ggml_vk_create_pipeline(device, device->pipeline_dmmv_id_q4_0_rp, "mul_mat_vec_id_q4_0_rp_f32_f32", mul_mat_vec_id_q4_0_rp_f32_f32_len, mul_mat_vec_id_q4_0_rp_f32_f32_data, "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {32, 1, 1}, {64, 32}, 1, true, false, 64);
++            // NR=2: 2 rows per lane, 64 rows per workgroup (MoE matvec -6% vs 1 row; dense keeps 1 row: fewer workgroups hurt there)
++            ggml_vk_create_pipeline(device, device->pipeline_dmmv_id_q4_0_rp, "mul_mat_vec_id_q4_0_rp_f32_f32", mul_mat_vec_id_q4_0_rp_f32_f32_len, mul_mat_vec_id_q4_0_rp_f32_f32_data, "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {64, 1, 1}, {64, 64}, 1, true, false, 64);
+         }
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q4_0], "mul_mat_vec_id_q4_0_f32",       arr_dmmv_id_q4_0_f32_f32_len[reduc],    arr_dmmv_id_q4_0_f32_f32_data[reduc],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq}, 1, true, use_subgroups, force_subgroup_size);
+         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q4_1], "mul_mat_vec_id_q4_1_f32",       arr_dmmv_id_q4_1_f32_f32_len[reduc],    arr_dmmv_id_q4_1_f32_f32_data[reduc],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {2*rm_stdq, 1, 1}, {wg_size_subgroup, 2*rm_stdq}, 1, true, use_subgroups, force_subgroup_size);
+@@ -7629,7 +7630,7 @@
+     vk_device & dev = ctx->device;
+     // 3D (MUL_MAT_ID experts) is repacked per expert slab; slabs > 1 need an even block count per slab
+     if (!dev->q4_0_rp || t->type != GGML_TYPE_Q4_0 || t->buffer == nullptr || t->view_src != nullptr ||
+-        t->ne[3] != 1 || (t->ne[2] > 1 && (t->ne[1] * (t->ne[0] / 32)) % 2 != 0) ||
++        t->ne[3] != 1 || t->ne[1] % 32 != 0 ||  // 32-row tiles (q4_0_repack.comp)
+         !ggml_is_contiguous(t) || !ggml_backend_buffer_is_vk(t->buffer)) {
+         return false;
+     }
+diff -ruN a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q4_0_rp.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q4_0_rp.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q4_0_rp.comp	2026-12-05 17:36:29.531158416 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_q4_0_rp.comp	2026-12-06 02:10:22.730130720 +0000
+@@ -22,10 +22,11 @@
+     const uint kb = r / p.M;
+     const uint b16 = slab * per * 9;
+     const uint b32 = b16 / 2;
+-    const float d = float(a16[b16 + (p.K/8)*p.M*2 + kb*p.M + row]);
++    const uint tb = (row/32)*nb + kb;  // 32-row tile, block
++    const float d = float(a16[b16 + (p.K/8)*p.M*2 + tb*32 + row%32]);
+     const uint ob = slab*p.M*p.K + row*p.K + kb*32;
+     [[unroll]] for (uint g = 0; g < 4; ++g) {
+-        const uint w = a32[b32 + (kb*4 + g)*p.M + row];
++        const uint w = a32[b32 + tb*128 + g*32 + row%32];
+         [[unroll]] for (uint n = 0; n < 8; ++n) {
+             data_b[ob + 8*g + n] = D_TYPE(d * (float((w >> (4*n)) & 0xFu) - 8.0f));
+         }
+diff -ruN a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_0_rp.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_0_rp.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_0_rp.comp	2026-12-05 17:36:29.531626698 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_0_rp.comp	2026-12-06 02:10:22.786759743 +0000
+@@ -4,20 +4,26 @@
+ 
+ #include "mul_mat_vec_base.glsl"
+ 
+-// Adreno q4_0 dmmv on the repacked layout (q4_0_repack.comp), GenieX/Adreno-OpenCL style:
+-// one lane = one row, 2 k-slices per workgroup, nibble words coalesced across lanes,
+-// B chunks staged in shared memory (LDS broadcast). BLOCK_SIZE must be 64, 32 rows per WG.
++// Adreno q4_0 dmmv on the repacked layout (q4_0_repack.comp: 32-row tiles), GenieX/Adreno-OpenCL style:
++// one lane = NR rows (NR tiles apart, more loads in flight), KS k-slices per workgroup, nibble words
++// coalesced across lanes, B chunks staged in shared memory (LDS broadcast). BLOCK_SIZE must be 64,
++// rows per WG = NR * 64 / KS. A must go through isam (readonly): ldib for the u32 words is 6x slower.
+ // Columns are done in passes of at most 4: 8 columns at once (24 accumulators, 18 KB LDS) faults the a650 (00E41005).
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+ layout (binding = 0) readonly buffer AU32 {uint data_a_u32[];};
+ layout (binding = 0) readonly buffer AU16 {float16_t data_a_f16[];};
+ 
++#ifndef KS
+ #define KS 2
++#endif
++#ifndef NR
++#define NR 1
++#endif
+ #define CH 16u  // blocks per staged B chunk (2x16 ~= 2x32 in the #31e sweep)
+ const uint CB = NUM_COLS < 4u ? NUM_COLS : 4u;  // columns per pass
+ shared vec4 sb[CB * CH * 8u];
+-shared float part[CB * 64u];
++shared float part[CB * NR * BLOCK_SIZE];
+ 
+ void main() {
+     uint a_offset, b_offset, d_offset;
+@@ -32,8 +38,7 @@
+     const uint RPW = BLOCK_SIZE / KS;
+     const uint lr = tid % RPW;
+     const uint ks = tid / RPW;
+-    const uint row = RPW * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + lr;
+-    const uint rr = min(row, M - 1);
++    const uint row0 = RPW * NR * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + lr;
+     const uint nb = p.ncols / 32;
+     const uint sbase = (p.ncols / 8) * M * 2;
+     const uint nv = CH * 8;
+@@ -43,12 +48,21 @@
+     const uint e16 = 0;
+ #endif
+     const uint e32 = e16 / 2;
++    // per row: word base of its 32-row tile (+ lane), scale base
++    uint wb[NR], db[NR];
++    [[unroll]] for (uint r = 0; r < NR; ++r) {
++        const uint rr = min(row0 + r*RPW, M - 1);
++        wb[r] = e32 + (rr >> 5)*nb*128 + (rr & 31);
++        db[r] = e16 + sbase + (rr >> 5)*nb*32 + (rr & 31);
++    }
+ 
+     for (uint j0 = 0; j0 < NUM_COLS; j0 += CB) {
+         const uint nc = min(CB, NUM_COLS - j0);
+-        float acc[CB];
++        float acc[CB][NR];
+         [[unroll]] for (uint j = 0; j < CB; ++j) {
+-            acc[j] = 0.0;
++            [[unroll]] for (uint r = 0; r < NR; ++r) {
++                acc[j][r] = 0.0;
++            }
+         }
+ 
+         for (uint c = 0; c < nb; c += CH) {
+@@ -62,69 +76,89 @@
+             const uint ce = min(c + CH, nb);
+             for (uint kb = c + ks; kb < ce; kb += KS) {
+                 const uint yb = (kb - c) * 8;
+-                float a[CB];
++                uint w[NR][4];
++                [[unroll]] for (uint r = 0; r < NR; ++r) {
++                    [[unroll]] for (uint g = 0; g < 4; ++g) {
++                        w[r][g] = data_a_u32[wb[r] + kb*128 + g*32];
++                    }
++                }
++                float a[CB][NR];
+                 float sy[CB];
+                 [[unroll]] for (uint j = 0; j < CB; ++j) {
+-                    a[j] = 0.0;
+                     sy[j] = 0.0;
++                    [[unroll]] for (uint r = 0; r < NR; ++r) {
++                        a[j][r] = 0.0;
++                    }
+                 }
+                 [[unroll]] for (uint g = 0; g < 4; ++g) {
+-                    const uint w = data_a_u32[e32 + (kb*4 + g)*M + rr];
+-                    const vec4 q0 = vec4(bitfieldExtract(w, 0, 4), bitfieldExtract(w, 4, 4), bitfieldExtract(w, 8, 4), bitfieldExtract(w, 12, 4));
+-                    const vec4 q1 = vec4(bitfieldExtract(w, 16, 4), bitfieldExtract(w, 20, 4), bitfieldExtract(w, 24, 4), bitfieldExtract(w, 28, 4));
+                     [[unroll]] for (uint j = 0; j < CB; ++j) {
+                         if (j < nc) {
+                             const vec4 y0 = sb[j*nv + yb + 2*g];
+                             const vec4 y1 = sb[j*nv + yb + 2*g + 1];
+                             sy[j] += dot(y0 + y1, vec4(1.0));
+-                            a[j] += dot(y0, q0) + dot(y1, q1);
++                            [[unroll]] for (uint r = 0; r < NR; ++r) {
++                                const uint x = w[r][g];
++                                const vec4 q0 = vec4(bitfieldExtract(x, 0, 4), bitfieldExtract(x, 4, 4), bitfieldExtract(x, 8, 4), bitfieldExtract(x, 12, 4));
++                                const vec4 q1 = vec4(bitfieldExtract(x, 16, 4), bitfieldExtract(x, 20, 4), bitfieldExtract(x, 24, 4), bitfieldExtract(x, 28, 4));
++                                a[j][r] += dot(y0, q0) + dot(y1, q1);
++                            }
+                         }
+                     }
+                 }
+-                const float d = float(data_a_f16[e16 + sbase + kb*M + rr]);
+-                [[unroll]] for (uint j = 0; j < CB; ++j) {
+-                    acc[j] += d * (a[j] - 8.0 * sy[j]);
++                [[unroll]] for (uint r = 0; r < NR; ++r) {
++                    const float d = float(data_a_f16[db[r] + kb*32]);
++                    [[unroll]] for (uint j = 0; j < CB; ++j) {
++                        acc[j][r] += d * (a[j][r] - 8.0 * sy[j]);
++                    }
+                 }
+             }
+         }
+ 
+         barrier();
+         [[unroll]] for (uint j = 0; j < CB; ++j) {
+-            part[j*64 + tid] = acc[j];
++            [[unroll]] for (uint r = 0; r < NR; ++r) {
++                part[(j*NR + r)*BLOCK_SIZE + tid] = acc[j][r];
++            }
+         }
+         barrier();
+-        if (ks == 0 && row < M) {
+-            for (uint j = 0; j < nc; ++j) {
+-                const uint jj = j0 + j;
+-                float r = part[j*64 + tid];
+-                [[unroll]] for (uint s = 1; s < KS; ++s) {
+-                    r += part[j*64 + s*RPW + lr];
+-                }
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) {
+-                    r *= float(data_fuse0[WEIGHT_SCALE_INDEX(row)]);
+-                }
++        if (ks == 0) {
++            [[unroll]] for (uint r = 0; r < NR; ++r) {
++                const uint row = row0 + r*RPW;
++                if (row >= M) {
++                    continue;
++                }
++                for (uint j = 0; j < nc; ++j) {
++                    const uint jj = j0 + j;
++                    float v = part[(j*NR + r)*BLOCK_SIZE + tid];
++                    [[unroll]] for (uint s = 1; s < KS; ++s) {
++                        v += part[(j*NR + r)*BLOCK_SIZE + s*RPW + lr];
++                    }
++                    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) {
++                        v *= float(data_fuse0[WEIGHT_SCALE_INDEX(row)]);
++                    }
+ #ifdef MUL_MAT_ID
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+-                    r += float(data_fuse0[expert_id*p.stride_d + row]);
+-                }
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+-                    r *= float(data_fuse0[gl_GlobalInvocationID.y]);
+-                }
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+-                    r *= float(data_fuse1[gl_GlobalInvocationID.y]);
+-                }
+-                if (expert_skip) {
+-                    r = 0.0;
+-                }
++                    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
++                        v += float(data_fuse0[expert_id*p.stride_d + row]);
++                    }
++                    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
++                        v *= float(data_fuse0[gl_GlobalInvocationID.y]);
++                    }
++                    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
++                        v *= float(data_fuse1[gl_GlobalInvocationID.y]);
++                    }
++                    if (expert_skip) {
++                        v = 0.0;
++                    }
+ #else
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+-                    r += float(data_fuse0[jj*p.batch_stride_d + d_offset + row]);
+-                }
+-                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+-                    r += float(data_fuse1[jj*p.batch_stride_d + d_offset + row]);
+-                }
++                    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
++                        v += float(data_fuse0[jj*p.batch_stride_d + d_offset + row]);
++                    }
++                    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
++                        v += float(data_fuse1[jj*p.batch_stride_d + d_offset + row]);
++                    }
+ #endif
+-                data_d[jj*p.batch_stride_d + d_offset + row] = D_TYPE(r);
++                    data_d[jj*p.batch_stride_d + d_offset + row] = D_TYPE(v);
++                }
+             }
+         }
+     }
+diff -ruN a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl	2026-12-06 00:25:23.525057216 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl	2026-12-06 02:10:22.730444705 +0000
+@@ -368,7 +368,7 @@
+ #else
+     if (MmTypeA == MM_TYPE_Q4_0_RP) {
+         // same 8 values as the q4_0 branch below, read from the per-expert repacked slab:
+-        // u32 nibble words at [(kb*4+g)*M + m] (word g = elements 8g..8g+7), f16 scales at [(K/8)*M*2 + kb*M + m]
++        // u32 nibble words at [((m/32)*nb + kb)*128 + g*32 + m%32] (word g = elements 8g..8g+7), f16 scales at [(K/8)*M*2 + ((m/32)*nb + kb)*32 + m%32]
+         // block = absolute k of this BK tile, row = 8-element group in it; slab (expert / batch) set once in main()
+         const uint k_pair = row * 2;
+         const uint k8 = block / 8 + row;
+@@ -377,10 +377,11 @@
+         const uint m = min(idx_m, p.M - 1);  // ponytail: clamp, rows >= M are never stored to dst
+         const uint b16 = rp_slab * (p.batch_stride_a / 8) * 9 / 4;  // 18 B per 32 elements = 9 halves per 32 = bs8*9/4 halves per slab
+         const uint b32 = b16 / 2;
+-        const float d = float(a_rp16.data[b16 + (p.K / 8) * p.M * 2 + kb * p.M + m]);
++        const uint tb = (m / 32) * (p.K / 32) + kb;  // 32-row tile, block
++        const float d = float(a_rp16.data[b16 + (p.K / 8) * p.M * 2 + tb * 32 + m % 32]);
+         const uint sh = (iqs & 1) * 16;
+-        const uint w0 = a_rp32.data[b32 + (kb * 4 + iqs / 2) * p.M + m] >> sh;
+-        const uint w1 = a_rp32.data[b32 + (kb * 4 + 2 + iqs / 2) * p.M + m] >> sh;
++        const uint w0 = a_rp32.data[b32 + tb * 128 + (iqs / 2) * 32 + m % 32] >> sh;
++        const uint w1 = a_rp32.data[b32 + tb * 128 + (2 + iqs / 2) * 32 + m % 32] >> sh;
+         const vec4 v0 = (vec4(w0 & 0xF, (w0 >> 4) & 0xF, (w0 >> 8) & 0xF, (w0 >> 12) & 0xF) - 8.0f) * d;
+         const vec4 v1 = (vec4(w1 & 0xF, (w1 >> 4) & 0xF, (w1 >> 8) & 0xF, (w1 >> 12) & 0xF) - 8.0f) * d;
+ 
+diff -ruN a/ggml/src/ggml-vulkan/vulkan-shaders/q4_0_repack.comp b/ggml/src/ggml-vulkan/vulkan-shaders/q4_0_repack.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/q4_0_repack.comp	2026-12-05 17:36:29.530495246 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/q4_0_repack.comp	2026-12-06 02:10:22.729875194 +0000
+@@ -3,8 +3,9 @@
+ #include "dequant_head.glsl"
+ 
+ // Adreno q4_0 repack, per 2D slab (one slab, or one per expert of a 3D MUL_MAT_ID weight):
+-// [row][block] 18-byte q4_0 -> u32 nibble words at [(kb*4+g)*M + row]
+-// (word g = elements 8g..8g+7, nibble n = element 8g+n, raw 0..15) then f16 scales at [kb*M + row].
++// [row][block] 18-byte q4_0 -> u32 nibble words at [((row/32)*nb + kb)*128 + g*32 + row%32]
++// (word g = elements 8g..8g+7, nibble n = element 8g+n, raw 0..15) then f16 scales at [((row/32)*nb + kb)*32 + row%32].
++// Tiles of 32 rows keep one workgroup's weights contiguous (DRAM locality: dmmv -5..-11%); needs M % 32 == 0.
+ // Same size as the original; slab s starts at byte 18*M*nb*s (M*nb must be even for >1 slab).
+ // p.M = rows per slab, p.K = cols, p.nel = total elements.
+ // Reads use the 16-bit packed view: per-byte (8-bit) loads fault the a650 (00E41005).
+@@ -42,7 +43,7 @@
+             const uint xb = x[b0 + n/4] >> (8*(n%4));
+             w |= ((xb >> sh) & 0xFu) << (4*n);
+         }
+-        d32[b32 + (kb*4 + g)*p.M + row] = w;
++        d32[b32 + ((row/32)*nb + kb)*128 + g*32 + row%32] = w;
+     }
+-    d16[b16 + (p.K/8)*p.M*2 + kb*p.M + row] = data_a[t].d;
++    d16[b16 + (p.K/8)*p.M*2 + ((row/32)*nb + kb)*32 + row%32] = data_a[t].d;
+ }
+diff -ruN a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-06 01:26:02.049857625 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-06 02:10:22.730798709 +0000
+@@ -865,7 +865,7 @@
+             string_to_spv("q4_0_repack", "q4_0_repack.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
+             string_to_spv("dequant_q4_0_rp", "dequant_q4_0_rp.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
+             string_to_spv("mul_mat_vec_q4_0_rp_f32_f32", "mul_mat_vec_q4_0_rp.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+-            string_to_spv("mul_mat_vec_id_q4_0_rp_f32_f32", "mul_mat_vec_q4_0_rp.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
++            string_to_spv("mul_mat_vec_id_q4_0_rp_f32_f32", "mul_mat_vec_q4_0_rp.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"NR", "2"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+         }
+         // Fused dequant+transpose variant for FA quant-KV (per-head-contiguous f16 scratch).
+         if (tname == "q8_0") {
+diff -ruN a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+--- a/tests/test-backend-ops.cpp	2026-12-06 02:24:51.473057608 +0000
++++ b/tests/test-backend-ops.cpp	2026-12-06 02:24:51.479057510 +0000
+@@ -15979,6 +15979,13 @@
+     }
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 4, false, 1792, 512, 2048));
+ 
++    // LFM2.5 decode shapes (n=1): MoE top-4 of 32 with broadcast B, dense q4_0 matvecs
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 4, true, 1792, 1, 2048));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 4, true, 2048, 1, 1792));
++    for (auto mk : std::vector<std::array<int, 2>>{{2048, 2048}, {6144, 2048}, {7168, 2048}, {2048, 7168}, {512, 2048}}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
++    }
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));

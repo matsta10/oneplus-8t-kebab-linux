@@ -1,0 +1,17 @@
+[Unit]
+Description=llama-server (CPU, Ling-3.0-tiny Q4_0) on port 8080
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/llama/cpu/llama-server
+ConditionPathExists=/models/Ling-3.0-tiny-Q4_0-pure.gguf
+
+[Service]
+WorkingDirectory=/opt/llama/cpu
+Environment=LD_LIBRARY_PATH=/opt/llama/cpu
+ExecStart=/usr/bin/taskset -c 4-7 /opt/llama/cpu/llama-server -m /models/Ling-3.0-tiny-Q4_0-pure.gguf --alias ling-3.0-tiny -t 4 -tb 4 -c 8192 --parallel 1 --host 0.0.0.0 --port 8080 --metrics --slots
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
