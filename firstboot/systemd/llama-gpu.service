@@ -13,7 +13,6 @@ ConditionPathExists=/opt/mesa-fd/share/vulkan/icd.d/freedreno_icd.aarch64.json
 Environment=LLAMA_HOST=127.0.0.1
 EnvironmentFile=-/etc/default/llama-server
 WorkingDirectory=/opt/llama/gpu
-Environment=FD_DEV_FEATURES=supports_double_threadsize=0
 Environment=HOME=/root
 Environment=GGML_VK_NO_F16Y=1
 Environment=VK_ICD_FILENAMES=/opt/mesa-fd/share/vulkan/icd.d/freedreno_icd.aarch64.json

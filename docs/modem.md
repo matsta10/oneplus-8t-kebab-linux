@@ -4,7 +4,7 @@
 
 The 8T's modem is a separate Qualcomm SDX55 on the second PCIe link. It has no flash of its own: at power-on its bootloader waits for the host to send it firmware over the Sahara protocol.
 
-On the kebab-v8 kernel, tested on one phone:
+On the kebab-v8 kernel (v8.1 has the same modem support), tested on one phone:
 
 - The PCIe link comes up at boot (`17cb:0306` at `0002:01:00.0`) without the freeze earlier kernels had.
 - Loaded by hand, the modem gets all its images over Sahara in about 6 s and reaches mission mode: QRTR node 3 publishes 41 services (NAS, WDS, UIM, voice, SMS and others).
@@ -71,7 +71,7 @@ The backup holds your IMEI and RF calibration. Copy it off the phone, keep it pr
 ## Kill switches
 
 1. `/etc/modprobe.d/sdx55-killswitch.conf` (installed by default) blacklists `mhi_pci_generic` and `mhi_sahara_modem` and makes `mhi_net` a no-op. The PCIe link comes up but nothing talks to the modem until `kebab-modem start`.
-2. If the phone ever freezes at boot with the modem link on, force a restart (power + volume up) and boot `kebab-boot-7.2.0-kebab-v8-nomodem.img` once with `fastboot boot`. It is the same kernel with the modem's PCIe controller disabled in the DTB.
+2. If the phone ever freezes at boot with the modem link on, force a restart (power + volume up) and boot `kebab-boot-7.2.0-kebab-v8.1-nomodem.img` (or the v8 one) once with `fastboot boot`. It is the same kernel with the modem's PCIe controller disabled in the DTB.
 
 ## Next steps (not done)
 

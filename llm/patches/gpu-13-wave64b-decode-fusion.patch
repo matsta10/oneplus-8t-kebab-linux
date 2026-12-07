@@ -1,0 +1,28 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-07 15:18:42.646002692 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-07 15:15:39.000000000 +0000
+@@ -16612,6 +16612,13 @@
+ 
+ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                       int node_idx, topk_moe_mode mode) {
++    // Turnip: batched (prefill) fused gating moves LFM2 -ub 256 PPL by -1% vs the unfused ops (decode matches);
++    // fuse single-row (decode) graphs only until that is understood. GGML_VK_TOPK_MOE_BATCH=1 fuses batches again (debug).
++    static const bool batch_fuse = getenv("GGML_VK_TOPK_MOE_BATCH") != nullptr;
++    if (ctx->device->architecture == vk_device_architecture::QUALCOMM_ADRENO_TURNIP && !batch_fuse && ggml_nrows(cgraph->nodes[node_idx]) > 1) {
++        return false;
++    }
++
+     const ggml_tensor * softmax;
+     const ggml_tensor * weights;
+     const ggml_tensor * get_rows;
+--- a/tests/test-backend-ops.cpp	2026-12-07 15:18:42.656002528 +0000
++++ b/tests/test-backend-ops.cpp	2026-12-07 15:15:30.831152774 +0000
+@@ -15813,6 +15813,9 @@
+     for (float scale_w : {0.0f, 2.0f}) {
+         test_cases.emplace_back(new test_topk_moe({8, 22, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
+         test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
++        // LFM2 MoE (32 experts, top-4) at prefill batch sizes
++        test_cases.emplace_back(new test_topk_moe({32, 256, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
++        test_cases.emplace_back(new test_topk_moe({32, 512, 1, 1}, 4, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
+     }
+ 
+     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1

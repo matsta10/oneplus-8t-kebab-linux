@@ -1,6 +1,6 @@
 #!/bin/sh
-# Install Debian (Armbian's official kebab root filesystem) with the kebab-v8
-# kernel on an unlocked OnePlus 8T, from a Linux or macOS computer.
+# Install Debian (Armbian's official kebab root filesystem) with the kebab
+# kernel (release v8.1 by default) on an unlocked OnePlus 8T, from a Linux or macOS computer.
 #
 #   ./install.sh [--dry-run] [--dir DIR] [--armbian NAME|latest] [--release TAG]
 #   ./install.sh --bootstrap [--dir DIR] [--release TAG]
@@ -22,11 +22,12 @@
 set -eu
 
 REPO=${KEBAB_REPO:-matsta10/oneplus-8t-kebab-linux}
-RELEASE=v8
+RELEASE=v8.1
 # sha256 of each release's SHA256SUMS, so a changed release on GitHub is caught.
 pin_release() {
 	case $1 in
 	v8) echo 917236b9fbde639a85e9f36909f7b02e67fdbe592730a091df10c2000ea34338 ;;
+	v8.1) echo 2e0ff6ccf1cc8513deb7a3222a3564510a8a8523d8813dd223b96cc962754be9 ;;
 	esac
 }
 ARMBIAN_BASE=${ARMBIAN_BASE:-https://dl.armbian.com/oneplus-kebab/archive}
@@ -84,11 +85,11 @@ fetch() {	# fetch URL FILE: download unless already present, resuming a partial 
 	curl -fL --retry 3 --retry-delay 2 -C - -o "$DIR/$2.part" "$1" && mv "$DIR/$2.part" "$DIR/$2"
 }
 want() { grep " \*\{0,1\}$1\$" "$DIR/SHA256SUMS" | cut -d' ' -f1; }
-check_release_file() {
+check_release_file() {	# returns 1 (and deletes the file) on a mismatch
 	w=$(want "$1"); [ -n "$w" ] || die "$1 is not listed in SHA256SUMS"
 	printf '  %s ... ' "$1"
-	[ "$(sha "$DIR/$1")" = "$w" ] || { rm -f "$DIR/$1"; die "checksum mismatch for $1 (deleted it; run again)"; }
-	echo OK
+	if [ "$(sha "$DIR/$1")" = "$w" ]; then echo OK; return 0; fi
+	echo "mismatch"; rm -f "$DIR/$1"; return 1
 }
 command -v curl >/dev/null || die "curl not found"
 mkdir -p "$DIR"; DIR=$(cd "$DIR" && pwd)
@@ -106,7 +107,13 @@ BOOT=$(sed -n 's/^[0-9a-f]\{64\} *\*\{0,1\}\(kebab-boot-[^ ]*\.img\)$/\1/p' "$DI
 [ -n "$BOOT" ] || die "SHA256SUMS lists no boot image"
 REL=${BOOT#kebab-boot-}; REL=${REL%.img}
 MODS=modules-$REL.tgz NOMODEM=kebab-boot-$REL-nomodem.img
-for f in "$BOOT" "$NOMODEM" "$MODS" "$BUNDLE"; do fetch "$GH/$f" "$f" || die "cannot download $f"; check_release_file "$f"; done
+# A cached file from another release or a broken download is fetched once more.
+for f in "$BOOT" "$NOMODEM" "$MODS" "$BUNDLE"; do
+	fetch "$GH/$f" "$f" || die "cannot download $f"
+	check_release_file "$f" && continue
+	fetch "$GH/$f" "$f" || die "cannot download $f"
+	check_release_file "$f" || die "checksum mismatch for $f after a fresh download"
+done
 head -c 8 "$DIR/$BOOT" | grep -q 'ANDROID!' || die "$BOOT is not an Android boot image"
 [ "$(u32 "$DIR/$BOOT" 40)" = 2 ] || die "$BOOT is not a header version 2 boot image"
 [ "$(u32 "$DIR/$BOOT" 1648)" != 0 ] || die "$BOOT has no device tree section"

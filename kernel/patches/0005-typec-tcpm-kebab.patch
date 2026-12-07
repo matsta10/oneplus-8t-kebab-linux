@@ -5,6 +5,13 @@ on stop, and a 500 ms CC-attach poll while sourcing VBUS from an external
 regulator so TCPM notices the unplug.
 
 Origins: darknagel/oneplus-instantnoodlep-nura-unofficial 0094, 0097, 0098.
+v8.1: set_cc() no longer rewrites TYPEC_MODE_CFG for an Rp level change
+while the PMIC already has the partner attached as source. That rewrite
+restarted the Type-C state machine with VBUS already on from the MP2650,
+so CC_ATTACHED stayed 0, the detach poll dropped working OTG devices and
+a real unplug raised no IRQ. The poll's log line now includes the state
+machine status. Port stop uses disable_delayed_work_sync() for the poll
+(armbian/build#11754 review), so a late TCPM callback cannot queue it again.
 ---
 diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
 index e6b28648f..1c8ebef1f 100644
@@ -20,7 +27,7 @@ index e6b28648f..1c8ebef1f 100644
  
  	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
 diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
-index bf985efe1..c7964dea1 100644
+index bf985efe1..853dce93e 100644
 --- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
 +++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
 @@ -174,11 +174,15 @@ struct pmic_typec_port {
@@ -39,7 +46,7 @@ index bf985efe1..c7964dea1 100644
  
  	spinlock_t			lock;	/* Register atomicity */
  };
-@@ -273,6 +277,32 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
+@@ -273,6 +277,34 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
  	return IRQ_HANDLED;
  }
  
@@ -57,13 +64,15 @@ index bf985efe1..c7964dea1 100644
 +{
 +	struct pmic_typec_port *port =
 +		container_of(work, struct pmic_typec_port, src_detach_dwork.work);
-+	unsigned int misc;
++	unsigned int misc, sm = 0;
 +
 +	if (!port->vbus_enabled)
 +		return;
 +	if (!regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc) &&
 +	    !(misc & CC_ATTACHED)) {
-+		dev_info(port->dev, "source partner gone (misc 0x%02x), notifying TCPM\n", misc);
++		regmap_read(port->regmap, port->base + TYPEC_STATE_MACHINE_STATUS_REG, &sm);
++		dev_info(port->dev, "source partner gone (misc 0x%02x sm 0x%02x), notifying TCPM\n",
++			 misc, sm);
 +		tcpm_cc_change(port->tcpm_port);
 +	}
 +	schedule_delayed_work(&port->src_detach_dwork, msecs_to_jiffies(500));
@@ -72,7 +81,7 @@ index bf985efe1..c7964dea1 100644
  static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_port)
  {
  	struct device *dev = pmic_typec_port->dev;
-@@ -290,34 +320,40 @@ static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_p
+@@ -290,34 +322,40 @@ static int qcom_pmic_typec_port_vbus_detect(struct pmic_typec_port *pmic_typec_p
  	return !!(misc & TYPEC_VBUS_DETECT);
  }
  
@@ -133,7 +142,7 @@ index bf985efe1..c7964dea1 100644
  	return 0;
  }
  
-@@ -350,6 +386,8 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
+@@ -350,6 +388,8 @@ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool si
  
  	pmic_typec_port->vbus_enabled = on;
  	tcpm_vbus_change(tcpm->tcpm_port);
@@ -142,7 +151,7 @@ index bf985efe1..c7964dea1 100644
  
  done:
  	dev_dbg(tcpm->dev, "set_vbus set: %d result %d\n", on, ret);
-@@ -461,8 +499,8 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+@@ -461,8 +501,8 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
  	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
  	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
  	struct device *dev = pmic_typec_port->dev;
@@ -153,7 +162,7 @@ index bf985efe1..c7964dea1 100644
  	unsigned long flags;
  	int ret;
  
-@@ -478,6 +516,7 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+@@ -478,6 +518,7 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
  
  	switch (cc) {
  	case TYPEC_CC_OPEN:
@@ -161,15 +170,26 @@ index bf985efe1..c7964dea1 100644
  		currsrc = TYPEC_SRC_RP_SEL_80UA;
  		break;
  	case TYPEC_CC_RP_DEF:
-@@ -507,6 +546,21 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+@@ -507,6 +548,32 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
  			goto done;
  	}
  
-+	/* Apply Rp/Rd (or open CC), including changes during a power-role swap. */
-+	ret = regmap_write(pmic_typec_port->regmap,
-+			   pmic_typec_port->base + TYPEC_MODE_CFG_REG, mode);
-+	if (ret)
-+		goto done;
++	/*
++	 * Apply Rp/Rd (or open CC), including changes during a power-role swap.
++	 * v8.1: not for an Rp level change while the PMIC has the partner
++	 * attached as source; CURRSRC above is enough. Rewriting MODE_CFG
++	 * restarts the Type-C state machine, and with VBUS already on from an
++	 * external boost it never gets past AttachWait.SRC (needs vSafe0V):
++	 * CC_ATTACHED stays 0, so no detach IRQ on unplug and the detach poll
++	 * reports the partner gone while it is still there.
++	 */
++	if (mode != EN_SRC_ONLY ||
++	    (misc & (CC_ATTACHED | SNK_SRC_MODE)) != (CC_ATTACHED | SNK_SRC_MODE)) {
++		ret = regmap_write(pmic_typec_port->regmap,
++				   pmic_typec_port->base + TYPEC_MODE_CFG_REG, mode);
++		if (ret)
++			goto done;
++	}
 +
 +	/* Let hardware detect the orientation of the next attachment. */
 +	if (cc == TYPEC_CC_OPEN) {
@@ -183,7 +203,7 @@ index bf985efe1..c7964dea1 100644
  	pmic_typec_port->cc = cc;
  	qcom_pmic_set_cc_debounce(pmic_typec_port);
  	ret = 0;
-@@ -514,9 +568,19 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+@@ -514,9 +581,19 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
  done:
  	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
  
@@ -204,7 +224,7 @@ index bf985efe1..c7964dea1 100644
  		pmic_typec_port->debouncing_cc, !!(misc & CC_ATTACHED),
  		misc_to_cc(misc));
  
-@@ -526,10 +590,42 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+@@ -526,10 +603,42 @@ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
  static int qcom_pmic_typec_port_set_polarity(struct tcpc_dev *tcpc,
  					     enum typec_cc_polarity pol)
  {
@@ -248,7 +268,7 @@ index bf985efe1..c7964dea1 100644
  static int qcom_pmic_typec_port_set_vconn(struct tcpc_dev *tcpc, bool on)
  {
  	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
-@@ -605,6 +701,12 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
+@@ -605,6 +714,12 @@ static int qcom_pmic_typec_port_start_toggling(struct tcpc_dev *tcpc,
  
  	qcom_pmic_set_cc_debounce(pmic_typec_port);
  
@@ -261,17 +281,17 @@ index bf985efe1..c7964dea1 100644
  	/* force it to toggle at least once */
  	ret = regmap_write(pmic_typec_port->regmap,
  			   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
-@@ -693,6 +795,9 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
+@@ -693,6 +808,9 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
  
  	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
  		disable_irq(pmic_typec_port->irq_data[i].irq);
 +
 +	cancel_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork); /* v7.2: no work against a stopped port */
-+	cancel_delayed_work_sync(&pmic_typec_port->src_detach_dwork); /* v7.3 */
++	disable_delayed_work_sync(&pmic_typec_port->src_detach_dwork); /* no requeue after stop */
  }
  
  int qcom_pmic_typec_port_probe(struct platform_device *pdev,
-@@ -728,6 +833,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+@@ -728,6 +846,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
  	pmic_typec_port->vdd_vbus = devm_of_regulator_get_optional(dev,
  								   to_of_node(connector),
  								   "vbus");
@@ -279,7 +299,7 @@ index bf985efe1..c7964dea1 100644
  	if (pmic_typec_port->vdd_vbus == ERR_PTR(-ENODEV))
  		pmic_typec_port->vdd_vbus = devm_regulator_get(dev, "vdd-vbus");
  	if (IS_ERR(pmic_typec_port->vdd_vbus))
-@@ -739,6 +845,8 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+@@ -739,6 +858,8 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
  	pmic_typec_port->nr_irqs = res->nr_irqs;
  	pmic_typec_port->irq_data = irq_data;
  	spin_lock_init(&pmic_typec_port->lock);
@@ -288,7 +308,7 @@ index bf985efe1..c7964dea1 100644
  	INIT_DELAYED_WORK(&pmic_typec_port->cc_debounce_dwork,
  			  qcom_pmic_typec_port_cc_debounce);
  
-@@ -770,6 +878,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+@@ -770,6 +891,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
  	tcpm->tcpc.set_cc = qcom_pmic_typec_port_set_cc;
  	tcpm->tcpc.get_cc = qcom_pmic_typec_port_get_cc;
  	tcpm->tcpc.set_polarity = qcom_pmic_typec_port_set_polarity;

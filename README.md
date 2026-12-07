@@ -35,7 +35,7 @@ The tested phone reports project 19805 and runs OxygenOS 14 firmware. The boot i
 - Audio has not been set up or tested.
 - Fast charging (65 W Warp). Charging is capped at 1.1 A by design.
 - Suspend. The phone is meant to stay on; nothing here has been tested with suspend.
-- The fix for a USB-C port stuck in source role after unplugging an adapter has not been confirmed on hardware. A manual reset is in the charging doc.
+- A USB PD power-role swap from sink to source (a dock that hands power back) has not been tested and may still hit the old Type-C problem described in the charging doc.
 - Bluetooth has not been tested.
 - Starting the modem automatically at boot has not been tested; the tested path is starting it by hand.
 
@@ -104,7 +104,7 @@ The script:
 3. unpacks the root filesystem and checks it is an ext4 filesystem;
 4. checks the phone: exactly one device in fastboot mode (every later fastboot command goes to that phone by serial number), platform `kona`, bootloader unlocked, two slots, a 96 MiB `boot_a`, and that the boot image and root filesystem fit their partitions. Fastboot cannot tell an 8T from the OnePlus 8 or 8 Pro, which report the same platform, so it asks for the model number and repeats it in the final warning. Only go on if the phone really is an 8T;
 5. shows exactly what it will write and waits until you type `ERASE`;
-6. flashes the kebab-v8 boot image to `boot_a` and the root filesystem to `userdata`, makes slot A active and reboots.
+6. flashes the kebab boot image (v8.1 by default; `--release v8` for the previous one) to `boot_a` and the root filesystem to `userdata`, makes slot A active and reboots.
 
 It never writes `boot_b`, `dtbo`, `vbmeta`, `recovery`, the modem partitions or `persist`. Large files already in `./kebab-install/` are reused, so a second run does not download them again. If the phone currently runs from slot B, the script still makes slot A active and says so; `--slot b --i-know-slot-b-is-untested` writes `boot_b` instead, which has never been tested.
 
@@ -125,7 +125,7 @@ The phone has no Wi-Fi yet at this point, because the Wi-Fi driver is one of the
 This logs in as root (Armbian's default password is `1234`), copies the release files to `/root/kebab-install/` on the phone, checks their sha256 there and runs `kebab/bootstrap.sh`, which:
 
 1. makes you set a new root password before anything else, and skips Armbian's own first-login wizard (run `armbian-config` later for locale, time zone or a normal user);
-2. installs the kebab-v8 modules into `/usr/lib/modules` (never with `tar -C /`, which breaks merged-usr systems) using the same code as `kebab-update`, and writes the boot image to `boot_a` only if it is not already there;
+2. installs the kernel modules into `/usr/lib/modules` (never with `tar -C /`, which breaks merged-usr systems) using the same code as `kebab-update`, and writes the boot image to `boot_a` only if it is not already there;
 3. loads the Wi-Fi driver and runs `kebab-firstboot`, which:
    - asks for your Wi-Fi network and password (stored in `/etc/netplan/30-wifi.yaml`, readable only by root);
    - holds Armbian's kernel packages (see below);
@@ -136,9 +136,9 @@ This logs in as root (Armbian's default password is `1234`), copies the release 
 If the phone already has network some other way, the same bootstrap can run on the phone directly:
 
 ```sh
-cd /root && curl -fL --remote-name-all https://github.com/matsta10/oneplus-8t-kebab-linux/releases/download/v8/{SHA256SUMS,kebab-boot-7.2.0-kebab-v8.img,modules-7.2.0-kebab-v8.tgz,kebab-bootstrap-v8.tar.gz} \
-  && echo "917236b9fbde639a85e9f36909f7b02e67fdbe592730a091df10c2000ea34338  SHA256SUMS" | sha256sum -c \
-  && sha256sum -c --ignore-missing SHA256SUMS && tar xzf kebab-bootstrap-v8.tar.gz && sh kebab/bootstrap.sh /root
+cd /root && curl -fL --remote-name-all https://github.com/matsta10/oneplus-8t-kebab-linux/releases/download/v8.1/{SHA256SUMS,kebab-boot-7.2.0-kebab-v8.1.img,modules-7.2.0-kebab-v8.1.tgz,kebab-bootstrap-v8.1.tar.gz} \
+  && echo "2e0ff6ccf1cc8513deb7a3222a3564510a8a8523d8813dd223b96cc962754be9  SHA256SUMS" | sha256sum -c \
+  && sha256sum -c --ignore-missing SHA256SUMS && tar xzf kebab-bootstrap-v8.1.tar.gz && sh kebab/bootstrap.sh /root
 ```
 
 The second line checks `SHA256SUMS` against the same value `install.sh` pins.
@@ -158,7 +158,7 @@ Armbian publishes a boot image next to the root filesystem, and its instructions
 - On slot B with `dtbo_b` erased, both a 7.2 kernel and Armbian's 6.18 kernel (repacked as header version 2) started and then died without any output.
 - The phone's logs since the root filesystem was created show only the 7.2 kebab kernels booting, never 6.18.
 
-The working combination on this phone is slot A, the stock `dtbo_a` and the kebab-v8 boot image, so that is what the installer writes. Armbian's root filesystem does not care which kernel starts it: the boot image's small ramdisk mounts the partition called `userdata` and starts its `/sbin/init`.
+The working combination on this phone is slot A, the stock `dtbo_a` and the kebab boot image, so that is what the installer writes. Armbian's root filesystem does not care which kernel starts it: the boot image's small ramdisk mounts the partition called `userdata` and starts its `/sbin/init`.
 
 Armbian's kernel package also has a hook (`zz-update-abl-kernel`) that writes Armbian's kernel to the partition named in `/boot/armbianEnv.txt` (`boot_b`) on every kernel package upgrade. The kebab boot image's ramdisk blanks that name on every boot, before the system starts, so the hook does nothing even if Armbian's first-run service upgrades packages before the bootstrap. It changes only that one value, and only if the file exists. The bootstrap also holds Armbian's kernel packages.
 
@@ -174,8 +174,8 @@ Here slot A is marked good on every boot, from the very first one: Armbian's ima
 
 - **Force a restart:** hold power + volume up.
 - **Fastboot mode:** hold volume up + volume down + power.
-- **Android recovery appeared:** choose reboot to bootloader, then, from the folder you downloaded into (`kebab-install/` unless you used `--dir`): `fastboot flash boot_a kebab-boot-7.2.0-kebab-v8.img`, `fastboot set_active a`, `fastboot reboot`.
-- **Black screen with the modem link on:** from fastboot, `fastboot boot kebab-boot-7.2.0-kebab-v8-nomodem.img` (also in that folder) starts the same kernel once without the modem PCIe link. It writes nothing.
+- **Android recovery appeared:** choose reboot to bootloader, then, from the folder you downloaded into (`kebab-install/` unless you used `--dir`): `fastboot flash boot_a kebab-boot-7.2.0-kebab-v8.1.img`, `fastboot set_active a`, `fastboot reboot`.
+- **Black screen with the modem link on:** from fastboot, `fastboot boot kebab-boot-7.2.0-kebab-v8.1-nomodem.img` (also in that folder) starts the same kernel once without the modem PCIe link. It writes nothing.
 - **Root filesystem will not mount:** the ramdisk does not reboot. It starts USB networking with the phone at 172.16.42.1, but without a DHCP server, and prints on screen how to give the computer 172.16.42.2 by hand. To reinstall, force a restart into fastboot (hold volume up + volume down + power) and run `install.sh` again.
 - **A kernel update went wrong:** flash the previous boot image to `boot_a` from fastboot. `kebab-update` keeps copies of the last three in `/var/lib/kebab/boot-backup/` on the phone; copy them to your computer while the phone still works.
 
@@ -183,12 +183,14 @@ Here slot A is marked good on every boot, from the very first one: Armbian's ima
 
 Userspace is normal Debian: `apt update && apt full-upgrade`. Armbian's own 6.18 kernel packages are held, because the boot image does not use them.
 
-Kernel updates come from this repo's GitHub releases. On the phone:
+Kernel updates come from this repo's GitHub releases; what changed in each is in [CHANGELOG.md](CHANGELOG.md). On the phone:
 
 ```sh
 kebab-update --dry-run
 kebab-update               # or: kebab-update <tag>
 ```
+
+Going from v8 to v8.1 needs the new scripts first and `--force`, because the kernel release string stays `7.2.0-kebab-v8`; the exact commands are in the changelog.
 
 Before rebooting, copy the saved boot image to your computer. `kebab-update` prints its exact path and slot; on your computer:
 
@@ -202,19 +204,19 @@ Then reboot the phone. If the new kernel does not come up, put the phone in fast
 
 ## Local LLMs
 
-The phone runs llama.cpp's `llama-server` on port 8080. It listens only on the phone itself (127.0.0.1) by default, because it has no authentication. To use it from other machines on your network, for example Open WebUI, run `echo LLAMA_HOST=0.0.0.0 > /etc/default/llama-server` and restart the service. Ling-3.0-tiny (Q4_0) on the four big CPU cores is the default at about 30 t/s generation. The Adreno 650 can run it through Vulkan too, at about 26 t/s.
+The phone runs llama.cpp's `llama-server` on port 8080. It listens only on the phone itself (127.0.0.1) by default, because it has no authentication. To use it from other machines on your network, for example Open WebUI, run `echo LLAMA_HOST=0.0.0.0 > /etc/default/llama-server` and restart the service. Ling-3.0-tiny (Q4_0) on the four big CPU cores is the default at about 30 t/s generation. The Adreno 650 can run it through Vulkan too, at about 27 t/s.
 
 Generation speed (tg64, t/s), before and after. "Before" is stock llama.cpp on the stock Armbian setup (GPU at 587 MHz) when this work started on 5 December 2026:
 
 | Model | GPU before | GPU now | CPU before | CPU now |
 |---|---|---|---|---|
-| Ling-3.0-tiny Q4_0 | crashed on first token | 25.66 | 27.9 | 29.96 |
-| LFM2.5-8B-A1B Q4_0 | 4.73 | 24.96 | 22.8 | 24.77 |
-| Qwen3.5-9B Q4_0 | 2.0 | 4.96 | 4.7 | 5.16 |
+| Ling-3.0-tiny Q4_0 | crashed on first token | 26.8 | 27.9 | 29.96 |
+| LFM2.5-8B-A1B Q4_0 | 4.73 | 25.7 | 22.8 | 24.77 |
+| Qwen3.5-9B Q4_0 | 2.0 | 4.96 (previous GPU build) | 4.7 | 5.16 |
 
-Prompt processing now (pp512, t/s): Ling 74.9 GPU / 86.7 CPU, LFM2.5 70.1 / 61.4, Qwen3.5-9B 14.5 / 20.9.
+Prompt processing now (pp512, t/s): Ling 86.9 GPU / 86.7 CPU, LFM2.5 75.1 / 61.4, Qwen3.5-9B 14.5 / 20.9 (GPU figure from the previous GPU build).
 
-The GPU gains come from llama.cpp patches for Turnip on the Adreno 650 plus the higher GPU clock (925 MHz). The CPU gains are smaller: an in-place state update for Ling, and for LFM2.5 a model file with a Q4_0 output head. The "before" CPU figures for LFM2.5 and Qwen used the earlier model files, so treat those two as approximate.
+The GPU gains come from llama.cpp patches for Turnip on the Adreno 650 plus the higher GPU clock (925 MHz). The current GPU build no longer needs the `FD_DEV_FEATURES` setting and fixes a prefill accuracy bug in the repacked q4_0 expert matmuls; see the LLM notes. The CPU gains are smaller: an in-place state update for Ling, and for LFM2.5 a model file with a Q4_0 output head. The "before" CPU figures for LFM2.5 and Qwen used the earlier model files, so treat those two as approximate.
 
 Memory bandwidth (LPDDR4X, about 29 GB/s measured) sets the ceiling for both. The patches are in `llm/patches/`. Build steps, the model recipe, perplexity checks and the Turnip pitfalls are in [docs/llm.md](docs/llm.md).
 
@@ -232,6 +234,7 @@ The screen shows a dashboard (`dash/`) with the server's speed, GPU load and clo
 | `dash/` | the screen dashboard (Rust and bash) |
 | `llm/patches/` | llama.cpp and Mesa patches |
 | `docs/` | charging, modem and LLM notes |
+| `CHANGELOG.md` | what changed in each release |
 | `release/` | what goes in a GitHub release, how to build each file, and an optional custom root filesystem |
 
 ## Credits

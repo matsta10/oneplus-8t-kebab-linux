@@ -4,6 +4,18 @@ Large files go in GitHub releases, not in git. `install.sh`, `bootstrap.sh` and 
 
 The root filesystem is not part of a release. Users get Armbian's official image straight from Armbian, and `install.sh` checks it.
 
+## v8.1
+
+| File | sha256 | What it is |
+|---|---|---|
+| `kebab-boot-7.2.0-kebab-v8.1.img` | `d09774464c4e541f773a6bd7559bbb199b90eeb8eef408c557ce54772b4fd546` | boot image: v8.1 kernel (OTG fix), same device tree |
+| `kebab-boot-7.2.0-kebab-v8.1-nomodem.img` | `6607655cf7bdcfca958ac72ca0b50a48a27d6fa9ce434148d7e7be446be9643b` | same, modem PCIe link disabled |
+| `modules-7.2.0-kebab-v8.1.tgz` | `ae1d76cb06d1a4ede187c4f01e31c8d7c70288d62ecb5eb6966f77e1fd1faef5` | v8's modules with the review-fixed MP2650 module; still under `lib/modules/7.2.0-kebab-v8/` |
+| `kebab-bootstrap-v8.1.tar.gz` | `cd5c5325f625fcd05404e5de31553259e3f21282e344c5cad629d8eee276253e` | bootstrap bundle |
+| `SHA256SUMS` | | sha256 of the four files above; its own sha256 is pinned in `install.sh` |
+
+File names carry the build label (`7.2.0-kebab-v8.1`); the kernel release (`uname -r`) stays `7.2.0-kebab-v8`, and `update.sh` reads it from the tarball. The boot images were built with `kernel/build-bootimg.sh` from the v8.1 `Image.gz` (sha256 `63f711b0e006c891526fcdf375efa897f7bf886f9cb236d96133adfb128c01af`), the kernel-built DTB (the result matches v8's, `b1de8b47…`) and the v8 release ramdisk. Given the phone's older ramdisk instead, the same script rebuilds the image the test phone runs (`b276914f…`) byte for byte. The MP2650 module is the one loaded on the test phone (md5 `0bdf359a2b84d3396d222c9d90a28f18`). See `CHANGELOG.md` for what was tested.
+
 ## v8
 
 | File | sha256 | What it is |
@@ -23,7 +35,7 @@ Both boot images carry the same tiny ramdisk: `kernel/minisw-init` as `/init`, e
 ## Building them
 
 - Boot images and modules: `kernel/README.md`.
-- Bootstrap bundle: `release/make-bundle.sh v8 <outdir>`.
+- Bootstrap bundle: `release/make-bundle.sh <tag> <outdir>`.
 - Checksums: in the output folder, `sha256sum kebab-boot-* modules-* kebab-bootstrap-* > SHA256SUMS`. Then put the sha256 of that `SHA256SUMS` into `pin_release` in `install.sh` and into the README's one-line bootstrap, in the same commit.
 - Optional extras for `firstboot/prebuilt/` (picked up when present): `kebab-dash-rs` (`cd dash/kebab-dash && cargo build --release` on aarch64, Rust 1.85 or newer), and `tqftpserv-sdx55` and `mhi_efs_sync` (see `docs/modem.md`).
 

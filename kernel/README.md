@@ -1,17 +1,17 @@
-# Kernel 7.2.0-kebab-v8
+# Kernel 7.2.0-kebab-v8 (releases v8 and v8.1)
 
-The kernel is Anmol Verma's OnePlus 8T tree ([oianmol/linux-omamobile](https://github.com/oianmol/linux-omamobile), branch `kebab-sm8250-7.2`, commit `7921e86b5`, tag `kebab-v1-20261129`) plus the six patches in `patches/`. Applying them to that commit reproduces the touched files of the tree the released image was built from, byte for byte.
+The kernel is Anmol Verma's OnePlus 8T tree ([oianmol/linux-omamobile](https://github.com/oianmol/linux-omamobile), branch `kebab-sm8250-7.2`, commit `7921e86b5`, tag `kebab-v1-20261129`) plus the six patches in `patches/`. Applying them to that commit reproduces the touched files of the tree the v8.1 image was built from, byte for byte, with one exception: in `0005`, port stop uses `disable_delayed_work_sync()` for the detach poll (a review fix made after the v8.1 build), where the v8.1 kernel still has `cancel_delayed_work_sync()`.
 
 | Patch | What it does |
 |---|---|
 | `0001-arm64-dts-kebab-board` | sm8250 GPU OPPs from 305 to 925 MHz with ACD; kebab board: GPU interconnect, i2c5 and the MP2650 node, connector `vbus-supply`, 5 V/3 A + 9 V/2 A sink PDOs, pcie2 with MBI and the modem GPIO states |
 | `0002-drm-msm-gpu-and-panel` | a650 GMU/HFI fixes, ACV bcms, msm_gem lock order, DSI 7nm PLL fixes, fbdev flag, amb655x panel prepare/unprepare |
 | `0003-fastrpc-soc-interconnect` | fastrpc fixes for the v66 DSPs, `qcom,kona` compatibles, writable interconnect debugfs client (root only) |
-| `0004-regulator-mp2650` | new MP2650 driver: OTG boost regulator and a conservative 2S charger (`mp2650-charger`) |
-| `0005-typec-tcpm-kebab` | USB PD on kebab, PR_SWAP fixes, a poll that frees a port stuck in source role |
+| `0004-regulator-mp2650` | new MP2650 driver: OTG boost regulator and a conservative 2S charger (`mp2650-charger`); v8.1 adds the stop, OTG and unbind checks from review |
+| `0005-typec-tcpm-kebab` | USB PD on kebab, PR_SWAP fixes, a poll that frees a port stuck in source role; v8.1 stops `set_cc()` restarting the Type-C state machine while sourcing (the OTG drop-out fix) |
 | `0006-mhi-sdx55-modem` | SDX55 support: Sahara v2 loader, fusion profile, `no_m3`, EFS port, channel config re-program |
 
-`config-7.2.0-kebab-v8` is the full `.config`. `CONFIG_LOCALVERSION` is `-kebab-v8`, so modules land in their own directory.
+`config-7.2.0-kebab-v8` is the full `.config`. `CONFIG_LOCALVERSION` is `-kebab-v8`, so modules land in their own directory. v8.1 keeps that release string: its module symbol table and device tree are the same as v8's, and only the MP2650 module changed.
 
 ## Build
 

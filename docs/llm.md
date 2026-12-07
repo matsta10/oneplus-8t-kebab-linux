@@ -8,23 +8,27 @@ All runs use `taskset -c 4-7` and `-t 4`, with `--prio 2` on the GPU and the sam
 
 | Model | GPU tg64 / pp512 | CPU tg64 / pp512 |
 |---|---|---|
-| Ling-3.0-tiny Q4_0 (pure) | 25.66 / 74.9 | 29.96 / 86.7 |
-| LFM2.5-8B-A1B Q4_0 (q4_0 head) | 24.96 / 70.1 | 24.77 / 61.4 |
-| Qwen3.5-9B Q4_0 (pure) | 4.96 / 14.5 (`-fa 0`) | 5.16 / 20.9 |
+| Ling-3.0-tiny Q4_0 (pure) | 26.8 / 86.9 | 29.96 / 86.7 |
+| LFM2.5-8B-A1B Q4_0 (q4_0 head) | 25.7 / 75.1 | 24.77 / 61.4 |
+| Qwen3.5-9B Q4_0 (pure) | 4.96 / 14.5 (`-fa 0`), previous GPU build | 5.16 / 20.9 |
 
-Through `llama-server`, the CPU build answered a chat request with Ling-3.0-tiny at 29.2 t/s. The GPU server with LFM2.5 did 23.7 t/s.
+The GPU figures for Ling and LFM2.5 are from the current GPU build (patches up to `gpu-14`), averaged over two rounds. Qwen3.5-9B was not re-measured on it; its GPU figures are from the build before `gpu-12`.
+
+Through `llama-server`, the CPU build answered a chat request with Ling-3.0-tiny at 29.2 t/s. The current GPU server, given two Ling chat prompts of 2475 and 2577 tokens, generated at 20.8 and 20.5 t/s and read the prompt at 76.9 t/s, with no GPU errors or hangs.
 
 Where these started: at the beginning of the work Vulkan managed 4.73 t/s on LFM2.5 at 587 MHz and crashed on Ling-3.0-tiny at the first decode.
 
 Decode is limited by memory bandwidth. The 8T has LPDDR4X with 33.5 GB/s theoretical and about 29 GB/s measured. The GPU's matrix-vector kernels reach 26 to 28 GB/s; the rest goes on dispatch and barrier overhead, 530 to 1000 dispatches per token. That is why the CPU stays level with or ahead of the GPU on these small mixture-of-experts models.
 
-Quality check, perplexity on GPL-3 text at context 256 (10 chunks; Qwen 3 chunks):
+Quality check, perplexity on GPL-3 text at context 256 (10 chunks; Qwen 3 chunks). `-ub 1` is the single-token decode path, `-ub 256` batched prefill:
 
-| Model | GPU `-ub 1` | GPU `-ub 256` | CPU |
-|---|---|---|---|
-| LFM2.5 | 14.488 | 13.902 | 14.51 |
-| Ling-3.0-tiny | 4.637 | 4.672 | 4.597 |
-| Qwen3.5-9B | 1.0549 | 1.0550 | 1.0546 |
+| Model | GPU `-ub 1` | GPU `-ub 256` | CPU `-ub 1` | CPU `-ub 256` |
+|---|---|---|---|---|
+| LFM2.5 | 14.489 | 14.465 | 14.51 | 14.61 |
+| Ling-3.0-tiny | 4.644 | 4.666 | 4.597 | 4.674 |
+| Qwen3.5-9B (previous GPU build) | 1.0549 | 1.0550 | 1.0546 | |
+
+Before `gpu-14`, the GPU's batched prefill perplexity for LFM2.5 was 13.94, about 4 % below both its own decode value and the CPU. A perplexity that is too low in prefill only looks like an improvement but is an error: the batched matmul for repacked q4_0 expert weights accumulated in f16, while every other q4_0 path accumulates in f32. Each operation stayed inside test-backend-ops' tolerance, but across all layers it moved the result. `gpu-14` makes that matmul accumulate in f32 too (prompt processing about 1.6 % slower) and adds tighter tests for the repacked matmuls. If GPU `-ub 256` perplexity is well below `-ub 1` on your build, suspect this first.
 
 ## Default setup
 
@@ -65,7 +69,7 @@ cmake -B build -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 -DGG
 cmake --build build -j --target llama-server
 ```
 
-GPU (apply `gpu-01` to `gpu-10` in order):
+GPU (apply `gpu-01` to `gpu-14` in order; `gpu-11` caps the softmax workgroup for long prompts, `gpu-12` to `gpu-14` are the wave64 changes below):
 
 ```sh
 cmake -B build -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
@@ -79,7 +83,8 @@ The patches were made against llama.cpp `918fe468` (28 November 2026). Newer mas
 
 ## Adreno 650 and Turnip notes
 
-- Run with `FD_DEV_FEATURES=supports_double_threadsize=0` (wave64). It is faster, but at wave64 Turnip's subgroup operations (ballot, shuffle, subgroupAdd and subgroup arithmetic) give wrong results. The patches use shared-memory versions of the affected kernels.
+- Do not set `FD_DEV_FEATURES=supports_double_threadsize=0` any more. It forces wave64 on every shader, and with it Turnip's subgroup operations (ballot, shuffle, subgroupAdd and subgroup arithmetic) gave wrong results, which is why `gpu-03` to `gpu-08` carried shared-memory workarounds. `gpu-12` instead asks for wave64 per pipeline through `VK_EXT_subgroup_size_control` and puts llama.cpp's own subgroup kernels back. Against the old build with the variable, that was 2.4 % faster generation on LFM2.5 and 5.1 % on Ling-3.0-tiny, and 8 % and 17 % faster prompt processing, with the same decode perplexity.
+- The softmax workgroup stays capped at 256 threads (`gpu-11`). At 512 Turnip rejects the shader on long prompts ("impossible to have enough concurrent waves") and the server crashed on a 2.6k-token prompt.
 - Integer dot product gives wrong results on Turnip because of a register parity problem in `dp2acc`. `gpu-02` turns it off; `llm/patches/mesa-ir3-sudot.patch` fixes it in Mesa but only gained 1.5 %. llama.cpp PR #33922 proposes the same gate upstream.
 - Compute shaders that compile to about 43 or more registers hang the GPU. Keep them at 32 or fewer (check with `IR3_SHADER_DEBUG=cs`).
 - `maxStorageBufferRange` is 128 MiB, so large weights are split into chunks, and the default 262k context aborts. Use `-c 65536` or less.

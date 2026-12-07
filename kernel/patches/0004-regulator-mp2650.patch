@@ -7,6 +7,7 @@ Also the Nura float-voltage fix in qcom_pm8150b_charger (node stays disabled).
 
 Register values cite LineageOS android_kernel_oneplus_sm8250 (oplus_mp2650.c);
 charge_behaviour/threshold interface after minhtritt1996/lemonades-linux. Nura 0068.
+Stop and unbind paths confirm CHG_EN is off; OTG enable requires it (armbian/build#11753 review).
 ---
 diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
 index a923abd6f..eb63a6a19 100644
@@ -88,7 +89,7 @@ diff --git a/drivers/regulator/mp2650-otg-regulator.c b/drivers/regulator/mp2650
 new file mode 100644
 --- /dev/null
 +++ b/drivers/regulator/mp2650-otg-regulator.c
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,610 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MPS MP2650 on the OnePlus 8T ("kebab"): OTG boost as a VBUS regulator, plus
@@ -117,7 +118,7 @@ new file mode 100644
 + *  - charging and OTG are mutually exclusive: the charger work never touches
 + *    CHG_EN while OTG_EN is set, and OTG enable clears CHG_EN first.
 + *
-+ * ponytail: no VOOC/charge-pump fast path, no JEITA steps, no AICL tuning.
++ * Not done: no VOOC/charge-pump fast path, no JEITA steps, no AICL tuning.
 + * One fixed profile (8.70 V / 1.1 A / 2 A input). Add vendor JEITA steps if
 + * we ever want the last ~0.15 V/cell of capacity or faster charging.
 + */
@@ -193,10 +194,11 @@ new file mode 100644
 +	struct delayed_work work;
 +	struct mutex lock;
 +	bool otg;		/* OTG regulator enabled */
-+	bool fault;		/* latched: read-back mismatch or pack over-voltage */
++	bool fault;		/* latched: I2C error, read-back mismatch or pack over-voltage */
++	bool pack_ov;		/* the fault was a pack over-voltage */
 +	bool user_off;		/* sysfs charging_enabled = 0 */
 +	bool temp_block;	/* outside the temperature window */
-+	/* v8 (lemonades 0015 interface): standard charge-limit knobs */
++	/* standard charge-limit knobs */
 +	int behaviour;		/* POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO / _INHIBIT_CHARGE */
 +	int start_threshold;	/* %, resume below this when capped */
 +	int end_threshold;	/* %, 100 = no cap (default: behaviour unchanged) */
@@ -206,15 +208,18 @@ new file mode 100644
 +/* Write masked bits and read them back. Any mismatch latches a fault. */
 +static int mp2650_wr(struct mp2650 *m, u8 reg, u8 mask, u8 val)
 +{
-+	unsigned int v;
++	unsigned int v = 0;
 +	int ret = regmap_update_bits(m->map, reg, mask, val);
 +
 +	if (!ret)
 +		ret = regmap_read(m->map, reg, &v);
 +	if (ret || (v & mask) != (val & mask)) {
 +		m->fault = true;
-+		dev_err(m->dev, "reg 0x%02x read-back 0x%02x != 0x%02x (mask 0x%02x), charging disabled\n",
-+			reg, v, val, mask);
++		if (ret)
++			dev_err(m->dev, "reg 0x%02x write failed (%d), charging disabled\n", reg, ret);
++		else
++			dev_err(m->dev, "reg 0x%02x read-back 0x%02x != 0x%02x (mask 0x%02x), charging disabled\n",
++				reg, v, val, mask);
 +		regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
 +		return ret ?: -EIO;
 +	}
@@ -270,7 +275,7 @@ new file mode 100644
 +static void mp2650_work(struct work_struct *w)
 +{
 +	struct mp2650 *m = container_of(w, struct mp2650, work.work);
-+	unsigned int r04 = 0, r09 = 0, r08;
++	unsigned int r04 = 0, r09 = 0, r08 = 0;
 +	int t, uv, cap;
 +	bool allow;
 +
@@ -290,6 +295,7 @@ new file mode 100644
 +
 +	if (!mp2650_gauge(POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv) && uv > PACK_OV_UV && !m->fault) {
 +		m->fault = true;
++		m->pack_ov = true;
 +		dev_err(m->dev, "pack %d uV > %d uV, charging disabled\n", uv, PACK_OV_UV);
 +	}
 +
@@ -314,12 +320,15 @@ new file mode 100644
 +
 +	allow = !m->fault && !m->user_off && !m->temp_block && !m->limit_inhibited;
 +	regmap_update_bits(m->map, REG08, REG08_CHG_EN, allow ? REG08_CHG_EN : 0);
-+	/* v8: "stop charging" must really land; retry once, then latch a fault. */
-+	if (!allow && !regmap_read(m->map, REG08, &r08) && (r08 & REG08_CHG_EN)) {
++	/*
++	 * "stop charging" must really land. A failed read is an unconfirmed
++	 * stop: retry once, then latch a fault.
++	 */
++	if (!allow && (regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN))) {
 +		regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
-+		if (!regmap_read(m->map, REG08, &r08) && (r08 & REG08_CHG_EN)) {
++		if (regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN)) {
 +			m->fault = true;
-+			dev_err(m->dev, "CHG_EN will not clear (REG08=0x%02x)\n", r08);
++			dev_err(m->dev, "CHG_EN not confirmed off (REG08=0x%02x)\n", r08);
 +		}
 +	}
 +out:
@@ -330,11 +339,21 @@ new file mode 100644
 +static int mp2650_otg_enable(struct regulator_dev *rdev)
 +{
 +	struct mp2650 *m = rdev_get_drvdata(rdev);
++	unsigned int r08 = 0;
 +	int ret;
 +
 +	mutex_lock(&m->lock);
-+	m->otg = true;
-+	regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);	/* never charge and boost */
++	/* Never charge and boost: CHG_EN must be confirmed off first. */
++	ret = regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0);
++	if (!ret)
++		ret = regmap_read(m->map, REG08, &r08);
++	if (ret || (r08 & REG08_CHG_EN)) {
++		m->fault = true;
++		dev_err(m->dev, "CHG_EN not confirmed off (%d, REG08=0x%02x), OTG not enabled\n",
++			ret, r08);
++		mutex_unlock(&m->lock);
++		return ret ?: -EIO;
++	}
 +	regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);	/* [C] mp2650_otg_enable() :1693 */
 +	mp2650_testmode_3f(m->map, 0x20);
 +	gpiod_set_value_cansleep(m->en, 1);
@@ -342,7 +361,16 @@ new file mode 100644
 +	ret = regmap_update_bits(m->map, REG08, REG08_OTG_EN, REG08_OTG_EN);
 +	usleep_range(10000, 12000);
 +	mp2650_testmode_3f(m->map, 0x00);
++	if (ret) {
++		/* Undo, and let the work re-arm the watchdog and charge policy. */
++		regmap_update_bits(m->map, REG08, REG08_OTG_EN, 0);
++		gpiod_set_value_cansleep(m->en, 0);
++		dev_err(m->dev, "OTG enable failed (%d)\n", ret);
++	}
++	m->otg = !ret;
 +	mutex_unlock(&m->lock);
++	if (ret)
++		mod_delayed_work(system_wq, &m->work, 0);
 +	return ret;
 +}
 +
@@ -425,7 +453,8 @@ new file mode 100644
 +			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 +		return 0;
 +	case POWER_SUPPLY_PROP_HEALTH:
-+		val->intval = m->fault ? POWER_SUPPLY_HEALTH_OVERVOLTAGE :
++		val->intval = m->pack_ov ? POWER_SUPPLY_HEALTH_OVERVOLTAGE :
++			      m->fault ? POWER_SUPPLY_HEALTH_UNSPEC_FAILURE :
 +			      m->temp_block ? POWER_SUPPLY_HEALTH_OVERHEAT :
 +			      POWER_SUPPLY_HEALTH_GOOD;
 +		return 0;
@@ -537,7 +566,7 @@ new file mode 100644
 +}
 +static DEVICE_ATTR_RW(charging_enabled);
 +
-+/* v8: what the chip actually has in CHG_EN, to check that a stop really landed */
++/* what the chip actually has in CHG_EN, to check that a stop really landed */
 +static ssize_t hw_charge_enabled_show(struct device *dev, struct device_attribute *a, char *buf)
 +{
 +	struct mp2650 *m = power_supply_get_drvdata(to_power_supply(dev));
@@ -566,8 +595,19 @@ new file mode 100644
 +{
 +	struct mp2650 *m = data;
 +
-+	cancel_delayed_work_sync(&m->work);
-+	/* Leave the chip as the vendor boot does: default profile, WDT off. */
++	unsigned int r08 = 0;
++
++	disable_delayed_work_sync(&m->work);
++	/*
++	 * Nothing supervises charging after this point, so stop it. Turn the
++	 * watchdog off only when the stop is confirmed. Otherwise leave it on:
++	 * it expires in 40 s and the chip returns to its power-on profile.
++	 */
++	if (regmap_update_bits(m->map, REG08, REG08_CHG_EN, 0) ||
++	    regmap_read(m->map, REG08, &r08) || (r08 & REG08_CHG_EN)) {
++		dev_err(m->dev, "CHG_EN not confirmed off at unbind, watchdog left on\n");
++		return;
++	}
 +	regmap_update_bits(m->map, REG09, REG09_WDT_MASK, 0);
 +}
 +
@@ -602,7 +642,7 @@ new file mode 100644
 +		regmap_read(m->map, REG14, &r14);
 +		dev_info(dev, "MP2650 at probe: REG07=0x%02x REG08=0x%02x REG0A=0x%02x REG13=0x%02x REG14=0x%02x\n",
 +			 r07, v, r0a, r13, r14);
-+		/* v8 (lemonades audit 5.3): a 3S/4S strap must never charge this 2S pack */
++		/* a 3S/4S strap must never charge this 2S pack */
 +		if (r07 & 0xc0)
 +			return dev_err_probe(dev, -EINVAL, "REG07[7:6]=%u, expected 0 (2S): not binding\n",
 +					     (r07 & 0xc0) >> 6);

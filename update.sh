@@ -8,6 +8,11 @@
 #   --from DIR   use DIR/SHA256SUMS, DIR/kebab-boot-*.img and DIR/modules-*.tgz
 #                instead of downloading (bootstrap.sh uses this)
 #
+# Release files come in pairs, kebab-boot-<label>.img and modules-<label>.tgz.
+# The label names the build (7.2.0-kebab-v8.1); the kernel release that
+# uname -r shows is read from the tarball (lib/modules/7.2.0-kebab-v8/), so a
+# fixed kernel can ship under a new label without changing its module path.
+#
 # 1. checks the sha256 of the boot image and the modules tarball, the boot
 #    image header, and every member of the tarball;
 # 2. unpacks the modules into a staging directory, moves any existing tree of
@@ -70,11 +75,11 @@ cd "$W"
 BOOT=$(sed -n 's/^[0-9a-f]\{64\} *\*\{0,1\}\(kebab-boot-[^ ]*\.img\)$/\1/p' SHA256SUMS | grep -v nomodem | head -1)
 [ -n "$BOOT" ] || die "SHA256SUMS lists no kebab-boot-*.img"
 # The modules must come from the same build as the boot image.
-REL=${BOOT#kebab-boot-}; REL=${REL%.img}
-case $REL in *[!A-Za-z0-9._+-]*|'') die "unexpected kernel release name '$REL'" ;; esac
-MODS=modules-$REL.tgz
+LABEL=${BOOT#kebab-boot-}; LABEL=${LABEL%.img}
+case $LABEL in *[!A-Za-z0-9._+-]*|'') die "unexpected release label '$LABEL'" ;; esac
+MODS=modules-$LABEL.tgz
 grep -q " \*\{0,1\}$MODS\$" SHA256SUMS || die "SHA256SUMS lists $BOOT but not $MODS"
-echo "boot image: $BOOT   modules: $MODS   kernel release: $REL"
+echo "boot image: $BOOT   modules: $MODS"
 [ -n "$FROM" ] || for f in "$BOOT" "$MODS"; do dl "$f"; done
 for f in "$BOOT" "$MODS"; do [ -f "$f" ] && [ ! -L "$f" ] || die "$f missing or not a regular file"; done
 grep -E " \*?($BOOT|$MODS)\$" SHA256SUMS | sha256sum -c - || die "checksum mismatch, nothing changed"
@@ -85,6 +90,12 @@ u32() { od -An -tu4 -j"$2" -N4 "$1" | tr -d ' \n'; }
 sz=$(stat -c %s "$BOOT"); psz=$(blockdev --getsize64 "$CUR")
 [ "$sz" -le "$psz" ] || die "image ($sz) larger than boot$SUF ($psz)"
 
+# The kernel release is the one directory under lib/modules/ in the tarball.
+tar tzf "$MODS" > "$STAGE/names" || die "cannot read $MODS"
+REL=$(sed -n 's#^lib/modules/\([^/]*\)/.*#\1#p' "$STAGE/names" | sort -u)
+[ "$(printf '%s\n' "$REL" | grep -c .)" = 1 ] || die "$MODS must hold exactly one lib/modules/<release>/"
+case $REL in *[!A-Za-z0-9._+-]*|'') die "unexpected kernel release name '$REL'" ;; esac
+echo "kernel release (uname -r after reboot): $REL"
 # Every member: a plain file or directory, under lib/modules/$REL/, no "..",
 # no spaces, no links. GNU tar -tv prints 6 fields for such a member.
 tar tzvf "$MODS" > "$STAGE/list" || die "cannot read $MODS"
@@ -101,8 +112,10 @@ have=$(head -c "$sz" "$CUR" | sha256sum | cut -d' ' -f1)
 WRITE=1; [ "$new" = "$have" ] && WRITE=0
 # Replacing the running kernel's modules with a different build of the same
 # release would leave the running kernel with mismatched modules.
+# (v8 -> v8.1 is such a case on purpose: same release string, compatible
+# modules, see the release notes.)
 [ $WRITE = 0 ] || [ "$REL" != "$(uname -r)" ] || [ $FORCE = 1 ] ||
-	die "$REL is the running kernel but boot$SUF holds a different build (use --force)"
+	die "the new build keeps kernel release $REL, which is running now; if its release notes say the modules are compatible (v8 to v8.1 is), run again with --force"
 
 echo "== modules -> /usr/lib/modules/$REL"
 D=/usr/lib/modules/$REL MB=/var/lib/kebab/modules-backup

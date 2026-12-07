@@ -1,0 +1,332 @@
+diff -ruN -x '*.orig' a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h	2026-12-06 17:36:26.371748984 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h	2026-12-07 11:01:10.000000000 +0000
+@@ -408,6 +408,7 @@
+     NVIDIA_PRE_TURING,
+     NVIDIA_TURING,
+     QUALCOMM_ADRENO,
++    QUALCOMM_ADRENO_TURNIP,
+ };
+ 
+ enum vk_conv_shapes {
+diff -ruN -x '*.orig' a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-06 21:38:59.776804586 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-07 12:44:10.000000000 +0000
+@@ -2456,6 +2456,9 @@
+ 
+         if (!require_full_subgroups && required_subgroup_size == 0) {
+             required_subgroup_size = get_subgroup_size(name, device->architecture);
++        } else if (required_subgroup_size == 0 && device->architecture == vk_device_architecture::QUALCOMM_ADRENO_TURNIP) {
++            // sized for device->subgroup_size (64), not the driver default (128)
++            required_subgroup_size = device->subgroup_size;
+         }
+ 
+         vk_pipeline *ptr = &base_pipeline;
+@@ -3610,11 +3613,11 @@
+         const uint32_t wg_size_subgroup16 = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size16 : (subgroup_size16 * 4);
+ 
+         const shader_reduction_mode reduc = (use_subgroups && w == DMMV_WG_SIZE_SUBGROUP) ? SHADER_REDUCTION_MODE_SUBGROUP :
+-                                            (use_subgroups && w == DMMV_WG_SIZE_LARGE && device->vendor_id != VK_VENDOR_ID_QUALCOMM) ? SHADER_REDUCTION_MODE_HYBRID :
++                                            (use_subgroups && w == DMMV_WG_SIZE_LARGE) ? SHADER_REDUCTION_MODE_HYBRID :
+                                             SHADER_REDUCTION_MODE_SHMEM;
+ 
+         const shader_reduction_mode reduc16 = (use_subgroups16 && w == DMMV_WG_SIZE_SUBGROUP) ? SHADER_REDUCTION_MODE_SUBGROUP :
+-                                              (use_subgroups16 && w == DMMV_WG_SIZE_LARGE && device->vendor_id != VK_VENDOR_ID_QUALCOMM) ? SHADER_REDUCTION_MODE_HYBRID :
++                                              (use_subgroups16 && w == DMMV_WG_SIZE_LARGE) ? SHADER_REDUCTION_MODE_HYBRID :
+                                               SHADER_REDUCTION_MODE_SHMEM;
+ 
+         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+@@ -4272,8 +4275,9 @@
+     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32, "soft_max_f32", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+-    // Qualcomm with forced wave64: 512 threads = 8 waves, more than this shader fits -> pipeline rejected
+-    const uint32_t soft_max_wg_large = device->vendor_id == VK_VENDOR_ID_QUALCOMM ? 256 : 512;
++    // Turnip: ir3 compiles this shader at wave64 even unrequested, and 512 threads = 8 waves is more than it can keep
++    // resident -> pipeline rejected at n_kv > 1024. 256 threads; the shader loops over columns, so any ncols works.
++    const uint32_t soft_max_wg_large = device->architecture == vk_device_architecture::QUALCOMM_ADRENO_TURNIP ? 256 : 512;
+     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_wg512, "soft_max_f32_wg512", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { soft_max_wg_large }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_f16, "soft_max_f32_f16", soft_max_f32_f16_len, soft_max_f32_f16_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_f16_wg512, "soft_max_f32_f16_wg512", soft_max_f32_f16_len, soft_max_f32_f16_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { soft_max_wg_large }, 1);
+@@ -4322,8 +4326,7 @@
+                                   sizeof(int) * device->subgroup_size +
+                                   2 * sizeof(int) +
+                                   2 * (BLOCK_SIZE / device->subgroup_size) * sizeof(int);
+-            // Turnip (a6xx) gives wrong ballot/shuffle results in the nary search at subgroup 64 -> use the shmem argsort variant
+-            if (device->vendor_id != VK_VENDOR_ID_QUALCOMM && device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_shuffle && device->subgroup_ballot &&
++            if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_shuffle && device->subgroup_ballot &&
+                 nary_shmem <= device->properties.limits.maxComputeSharedMemorySize) {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_nary_search_f32_len, topk_nary_search_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, device->subgroup_size, device->subgroup_size_log2}, 1, true, true, device->subgroup_size);
+             } else if (2 * sizeof(int) * BLOCK_SIZE <= device->properties.limits.maxComputeSharedMemorySize) {
+@@ -4338,9 +4341,11 @@
+         const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
+         // the bucket scan needs one invocation per radix bucket
+         if (BLOCK_SIZE >= 256) {
+-            if (device->vendor_id != VK_VENDOR_ID_QUALCOMM && device->subgroup_arithmetic && device->subgroup_require_full_support) {
+-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
+-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
++            if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
++                // Turnip: 1024 threads at wave64 = 16 waves, more than can be resident -> pipeline rejected; use wave128
++                const uint32_t sg = device->architecture == vk_device_architecture::QUALCOMM_ADRENO_TURNIP ? device->subgroup_max_size : device->subgroup_size;
++                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, sg}, 1, true, true, sg);
++                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, sg}, 1, true, true, sg);
+             } else {
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0}, 1, true);
+                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1}, 1, true);
+@@ -4394,8 +4399,7 @@
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_count_equal_i32, "count_equal_i32", count_equal_i32_len, count_equal_i32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, { device->subgroup_size }, 1);
+ 
+-    // Turnip sg64: the subgroupExclusiveAdd prefix scan gives wrong tile offsets -> MUL_MAT_ID n>8 garbage/hangs
+-    if (device->vendor_id != VK_VENDOR_ID_QUALCOMM && device->subgroup_arithmetic && device->subgroup_vote && device->subgroup_require_full_support) {
++    if (device->subgroup_arithmetic && device->subgroup_vote && device->subgroup_require_full_support) {
+         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_subgroup_len, count_experts_subgroup_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true, true);
+     } else {
+         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_len, count_experts_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
+@@ -4499,8 +4503,7 @@
+             const bool gdn_packed_rows = S_V == 128u && device->vendor_id == VK_VENDOR_ID_NVIDIA &&
+                 gdn_subgroup_size == 32u && device->subgroup_arithmetic && device->subgroup_clustered;
+             uint32_t lanes_per_column;
+-            // Adreno/Turnip: subgroup reductions are wrong at wave64 and S_V/8 rows per lane faults the GPU;
+-            // use 16 lanes per column (8 rows/lane) with the shared-memory reduction below.
++            // Adreno: S_V/8 rows per lane faults the GPU; use 16 lanes per column (8 rows/lane).
+             const bool gdn_qcom = device->vendor_id == VK_VENDOR_ID_QUALCOMM;
+             if (device->vendor_id == VK_VENDOR_ID_INTEL || gdn_qcom) {
+                 // Intel Xe: full-width reduction (min rows/lane) ~10x over the COLS_PER_WG=8 rule.
+@@ -4536,8 +4539,8 @@
+             GGML_ASSERT((S_V % (gdn_subgroup_size / lanes_per_column)) == 0);
+ 
+             const bool need_partial_subgroup_reduce = lanes_per_column != 1u && lanes_per_column < gdn_subgroup_size;
+-            const bool use_clustered_reduce = !gdn_qcom && device->subgroup_arithmetic && device->subgroup_clustered && need_partial_subgroup_reduce;
+-            const bool use_subgroup_reduce = !gdn_qcom && device->subgroup_arithmetic && !need_partial_subgroup_reduce;
++            const bool use_clustered_reduce = device->subgroup_arithmetic && device->subgroup_clustered && need_partial_subgroup_reduce;
++            const bool use_subgroup_reduce = device->subgroup_arithmetic && !need_partial_subgroup_reduce;
+             const bool use_subgroup_ops = use_clustered_reduce || use_subgroup_reduce;
+             size_t gdn_len;
+             const void * gdn_data;
+@@ -4914,12 +4917,7 @@
+ 
+     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
+         for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
+-            if (device->vendor_id == VK_VENDOR_ID_QUALCOMM) {
+-                // shared-memory reductions: Turnip's subgroup ops are wrong at subgroup size 64
+-                ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_shmem_"+std::to_string(i), topk_moe_f32_shmem_len, topk_moe_f32_shmem_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true);
+-            } else {
+             ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
+-            }
+         }
+     }
+ 
+@@ -5586,6 +5584,17 @@
+ 
+         device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
+ 
++        // Turnip Adreno: wave128 by default, wave64 on request. Our shaders are sized and tuned for wave64, so size
++        // for 64: pipelines that use subgroups request 64 (explicitly, or via the full-subgroup rule in
++        // ggml_vk_create_pipeline), the rest keep the driver default; forcing 64 on those measured no faster.
++        // (FD_DEV_FEATURES=supports_double_threadsize=0 forced 64 everywhere but broke subgroup ops.)
++        if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && device->driver_id == vk::DriverId::eMesaTurnip &&
++            device->subgroup_size_control && device->subgroup_min_size <= 64 && device->subgroup_size > 64) {
++            device->architecture = vk_device_architecture::QUALCOMM_ADRENO_TURNIP;
++            device->subgroup_size = 64;
++            device->subgroup_size_log2 = 6;
++        }
++
+ #if defined(VK_KHR_cooperative_matrix)
+         device->coopmat_support = device->coopmat_support && coopmat_features.cooperativeMatrix;
+         device->coopmat1_fa_support = device->coopmat_support && device->subgroup_require_full_support;
+@@ -6038,11 +6047,8 @@
+ 
+         device->disable_descriptor_reuse = getenv("GGML_VK_DISABLE_DESCRIPTOR_REUSE") != nullptr;
+ 
+-        // Qualcomm (Turnip, subgroup 64): the partial sums use subgroupAdd, which returns wrong sums there
+-        // (same as RMS_NORM / TOPK); it only fires for single-row rms_norm, i.e. in decode (ub=1 PPL 29 vs 14.5)
+         device->add_rms_fusion = device->subgroup_arithmetic &&
+-                                 device->vendor_id != VK_VENDOR_ID_INTEL &&
+-                                 (device->vendor_id != VK_VENDOR_ID_QUALCOMM || getenv("GGML_VK_QC_ADD_RMS_FUSION"));
++                                 device->vendor_id != VK_VENDOR_ID_INTEL;
+         device->partials_binding_alignment =
+             std::max(4u, (uint32_t)device->properties.limits.minStorageBufferOffsetAlignment);
+ 
+@@ -16606,13 +16612,6 @@
+ 
+ bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
+                                       int node_idx, topk_moe_mode mode) {
+-    // Turnip a6xx: the subgroup variant fails TOPK_MOE tests (wrong expert weights); Qualcomm uses the shared-memory variant.
+-    // GGML_VK_QC_NO_TOPK_MOE_FUSION=1 runs it unfused again.
+-    static const bool qc_no_fuse = getenv("GGML_VK_QC_NO_TOPK_MOE_FUSION") != nullptr;
+-    if (ctx->device->vendor_id == VK_VENDOR_ID_QUALCOMM && qc_no_fuse) {
+-        return false;
+-    }
+-
+     const ggml_tensor * softmax;
+     const ggml_tensor * weights;
+     const ggml_tensor * get_rows;
+diff -ruN -x '*.orig' a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp	2026-12-06 03:53:01.000000000 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_moe.comp	2026-12-07 11:00:44.000000000 +0000
+@@ -47,43 +47,6 @@
+ 
+ const float INFINITY = 1.0 / 0.0;
+ 
+-#ifdef TOPK_SHMEM
+-// Turnip a6xx: subgroup arithmetic/shuffle are wrong at subgroup size 64, so reduce through shared memory.
+-// One row per gl_LocalInvocationID.y; every invocation reaches every barrier (no early return).
+-shared float sh_v[4][WARP_SIZE];
+-shared float sh_s[4][WARP_SIZE];
+-shared uint  sh_e[4][WARP_SIZE];
+-#define LANE gl_LocalInvocationID.x
+-#define LY   gl_LocalInvocationID.y
+-float red_max(float v) {
+-    sh_v[LY][LANE] = v;
+-    barrier();
+-    [[unroll]] for (uint s = WARP_SIZE / 2; s > 0; s >>= 1) {
+-        if (LANE < s) { sh_v[LY][LANE] = max(sh_v[LY][LANE], sh_v[LY][LANE + s]); }
+-        barrier();
+-    }
+-    const float r = sh_v[LY][0];
+-    barrier();
+-    return r;
+-}
+-float red_add(float v) {
+-    sh_v[LY][LANE] = v;
+-    barrier();
+-    [[unroll]] for (uint s = WARP_SIZE / 2; s > 0; s >>= 1) {
+-        if (LANE < s) { sh_v[LY][LANE] += sh_v[LY][LANE + s]; }
+-        barrier();
+-    }
+-    const float r = sh_v[LY][0];
+-    barrier();
+-    return r;
+-}
+-#define SG_MAX(x) red_max(x)
+-#define SG_ADD(x) red_add(x)
+-#else
+-#define SG_MAX(x) subgroupMax(x)
+-#define SG_ADD(x) subgroupAdd(x)
+-#endif
+-
+ // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
+ void softmax_warp_inplace(inout float vals[experts_per_thread], const uint limit, const uint lane, const bool use_limit) {
+     float max_val = -INFINITY;
+@@ -97,7 +60,7 @@
+         }
+     }
+ 
+-    max_val = SG_MAX(max_val);
++    max_val = subgroupMax(max_val);
+ 
+     float sum = 0.f;
+ 
+@@ -114,7 +77,7 @@
+         }
+     }
+ 
+-    sum = SG_ADD(sum);
++    sum = subgroupAdd(sum);
+ 
+     const float inv_sum = 1.0f / sum;
+ 
+@@ -129,23 +92,16 @@
+ }
+ 
+ void main() {
+-#ifdef TOPK_SHMEM
+-    const uint row = gl_WorkGroupID.x * gl_WorkGroupSize.y + gl_LocalInvocationID.y;
+-    const bool valid = row < n_rows;
+-    const uint lane = gl_LocalInvocationID.x;
+-#else
+     const uint row = gl_WorkGroupID.x * gl_WorkGroupSize.y + gl_SubgroupID;
+     if (row >= n_rows) {
+         return;
+     }
+-    const bool valid = true;
+-    const uint lane = gl_SubgroupInvocationID;
+-#endif
+ 
+     const uint logits_offset = n_experts * row;
+     const uint bias_offset = 0; // 1D
+     const uint weights_offset = n_expert_used * row;
+     const uint ids_offset = n_experts * row;
++    const uint lane = gl_SubgroupInvocationID;
+ 
+     float probs[experts_per_thread];
+     [[unroll]]
+@@ -156,7 +112,7 @@
+     [[unroll]]
+     for (uint i = 0; i < n_experts; i += WARP_SIZE) {
+         const uint expert = i + lane;
+-        probs[i / WARP_SIZE] = valid && (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
++        probs[i / WARP_SIZE] = (n_experts % WARP_SIZE == 0 || expert < n_experts) ? logits[logits_offset + expert] : -INFINITY;
+     }
+ 
+     if (gating_func == GATING_FUNC_SOFTMAX) {
+@@ -218,22 +174,6 @@
+             }
+         }
+ 
+-#ifdef TOPK_SHMEM
+-        sh_v[LY][lane] = max_val; sh_s[LY][lane] = max_val_s; sh_e[LY][lane] = max_expert;
+-        barrier();
+-        [[unroll]] for (uint s = WARP_SIZE / 2; s > 0; s >>= 1) {
+-            if (lane < s) {
+-                const float val_s = sh_s[LY][lane + s];
+-                const uint expert = sh_e[LY][lane + s];
+-                if (val_s > sh_s[LY][lane] || (val_s == sh_s[LY][lane] && expert < sh_e[LY][lane])) {
+-                    sh_v[LY][lane] = sh_v[LY][lane + s]; sh_s[LY][lane] = val_s; sh_e[LY][lane] = expert;
+-                }
+-            }
+-            barrier();
+-        }
+-        max_val = sh_v[LY][0]; max_val_s = sh_s[LY][0]; max_expert = sh_e[LY][0];
+-        barrier();
+-#else
+         [[unroll]]
+         for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
+             const float val    = subgroupShuffleXor(max_val, mask);
+@@ -245,7 +185,6 @@
+                 max_expert = expert;
+             }
+         }
+-#endif
+ 
+         if ((k & (WARP_SIZE - 1)) == lane) {
+             output_weights[k / WARP_SIZE] = max_val;
+@@ -254,15 +193,13 @@
+         if ((max_expert & (WARP_SIZE - 1)) == lane) {
+             selection_probs[max_expert / WARP_SIZE] = -INFINITY;
+ 
+-            if (valid) {
+-                ids[ids_offset + k] = max_expert;
+-            }
++            ids[ids_offset + k] = max_expert;
+             wt_sum += max_val;
+         }
+     }
+ 
+     if (with_norm != 0) {
+-        wt_sum              = SG_ADD(wt_sum);
++        wt_sum              = subgroupAdd(wt_sum);
+         wt_sum              = clamp(wt_sum, clamp_min, clamp_max) + norm_bias;
+         const float inv_sum = 1.0f / wt_sum;
+ 
+@@ -279,7 +216,7 @@
+     [[unroll]]
+     for (uint i = 0; i < experts_per_thread; ++i) {
+         uint idx = i * WARP_SIZE + lane;
+-        if (valid && idx < n_expert_used) {
++        if (idx < n_expert_used) {
+             weights[weights_offset + idx] = output_scale * output_weights[i] + output_bias;
+         }
+     }
+diff -ruN -x '*.orig' a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-06 17:22:24.870549803 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-07 11:00:44.000000000 +0000
+@@ -1290,7 +1290,6 @@
+     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+ 
+     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
+-    string_to_spv("topk_moe_f32_shmem", "topk_moe.comp", {{"TOPK_SHMEM", "1"}});
+ 
+     for (auto &c : compiles) {
+         c.wait();
