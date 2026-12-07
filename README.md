@@ -136,15 +136,21 @@ reboot
 
 ## Local LLMs
 
-The phone runs llama.cpp's `llama-server` on port 8080. Ling-3.0-tiny (Q4_0) on the four big CPU cores is the default at about 30 t/s generation. The Adreno 650 can run it through Vulkan too, at about 26 t/s:
+The phone runs llama.cpp's `llama-server` on port 8080. Ling-3.0-tiny (Q4_0) on the four big CPU cores is the default at about 30 t/s generation. The Adreno 650 can run it through Vulkan too, at about 26 t/s.
 
-| Model | GPU tg64 / pp512 | CPU tg64 / pp512 |
-|---|---|---|
-| Ling-3.0-tiny Q4_0 | 25.66 / 74.9 | 29.96 / 86.7 |
-| LFM2.5-8B-A1B Q4_0 | 24.96 / 70.1 | 24.77 / 61.4 |
-| Qwen3.5-9B Q4_0 | 4.96 / 14.5 | 5.16 / 20.9 |
+Generation speed (tg64, t/s), before and after. "Before" is stock llama.cpp on the stock Armbian setup (GPU at 587 MHz) when this work started on 5 December 2026:
 
-Memory bandwidth (LPDDR4X, about 29 GB/s measured) sets the ceiling for both. Getting the GPU from 4.73 t/s on LFM2.5 to level with the CPU took a stack of llama.cpp patches for Turnip on the Adreno 650; they are in `llm/patches/`. Build steps, the model recipe, perplexity checks and the Turnip pitfalls are in [docs/llm.md](docs/llm.md).
+| Model | GPU before | GPU now | CPU before | CPU now |
+|---|---|---|---|---|
+| Ling-3.0-tiny Q4_0 | crashed on first token | 25.66 | 27.9 | 29.96 |
+| LFM2.5-8B-A1B Q4_0 | 4.73 | 24.96 | 22.8 | 24.77 |
+| Qwen3.5-9B Q4_0 | 2.0 | 4.96 | 4.7 | 5.16 |
+
+Prompt processing now (pp512, t/s): Ling 74.9 GPU / 86.7 CPU, LFM2.5 70.1 / 61.4, Qwen3.5-9B 14.5 / 20.9.
+
+The GPU gains come from llama.cpp patches for Turnip on the Adreno 650 plus the higher GPU clock (925 MHz). The CPU gains are smaller: an in-place state update for Ling, and for LFM2.5 a model file with a Q4_0 output head. The "before" CPU figures for LFM2.5 and Qwen used the earlier model files, so treat those two as approximate.
+
+Memory bandwidth (LPDDR4X, about 29 GB/s measured) sets the ceiling for both. The patches are in `llm/patches/`. Build steps, the model recipe, perplexity checks and the Turnip pitfalls are in [docs/llm.md](docs/llm.md).
 
 The screen shows a dashboard (`dash/`) with the server's speed, GPU load and clock, battery and temperatures. The Rust version draws straight to the framebuffer; a bash version is the fallback.
 
