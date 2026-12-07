@@ -1,14 +1,16 @@
 #!/bin/sh
-# One-time setup on the phone, run as root after the first login:
-#   /usr/local/share/kebab/firstboot/firstboot.sh   (or: kebab-firstboot)
+# One-time setup on the phone, run as root (bootstrap.sh calls it):
+#   kebab-firstboot [--password-only]
 # Safe to run again; it only (re)installs files and enables services.
 set -eu
+PWONLY=0; [ "${1:-}" = --password-only ] && PWONLY=1
 HERE=$(dirname "$(readlink -f "$0")")
 SHARE=$(dirname "$HERE")
 PRE=$HERE/prebuilt            # optional binaries from the GitHub release
 say() { printf '\n== %s\n' "$*"; }
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
 
+if [ $PWONLY = 0 ]; then
 say "Device"
 prj=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot.prjname=//p')
 case "$prj" in
@@ -17,6 +19,7 @@ case "$prj" in
    echo "This build is for the 8T only. Press Enter to continue anyway, Ctrl-C to stop."; read -r _ ;;
 esac
 uname -r
+fi
 
 say "Root password"
 # The image ships with Armbian's default password. Refuse to continue until it is changed.
@@ -30,6 +33,29 @@ done
 echo "root password is set"
 # Armbian's image autologins root on every VT; turn that off now a password exists.
 rm -f /etc/systemd/system/getty@.service.d/override.conf
+# Armbian's own first-login wizard would ask for a new password again; skip it.
+# (armbian-config sets locale, time zone and a normal user later if you want them.)
+rm -f /root/.not_logged_in_yet
+[ $PWONLY = 1 ] && exit 0
+
+if [ ! -e /etc/netplan/30-wifi.yaml ]; then
+	say "Wi-Fi (optional)"
+	printf 'SSID (empty to skip): '; read -r ssid
+	if [ -n "$ssid" ]; then
+		stty -echo; printf 'Password: '; read -r psk; stty echo; echo
+		( umask 077
+		printf 'network:\n  version: 2\n  wifis:\n    wlp1s0:\n      dhcp4: true\n      access-points:\n        "%s":\n          password: "%s"\n' "$ssid" "$psk" > /etc/netplan/30-wifi.yaml )
+		netplan apply && sleep 10 && ip -br a show wlp1s0 || echo "Wi-Fi not up yet; check with: ip -br a"
+	fi
+fi
+
+say "Armbian's kernel hook"
+# Armbian's postinst hook (zz-update-abl-kernel) writes its own 6.18 kernel to
+# the slot named in armbianEnv.txt (boot_b) on every kernel package upgrade.
+# That kernel does not boot on this phone's bootloader, and this setup does not
+# use it, so blank the label (the hook then exits) and hold the packages.
+sed -i 's/^abl_boot_partition_label=.*/abl_boot_partition_label=/' /boot/armbianEnv.txt 2>/dev/null || true
+apt-mark hold linux-image-current-sm8250 linux-dtb-current-sm8250 >/dev/null 2>&1 || true
 
 say "Scripts and services"
 install -m 755 "$HERE/bin/gpu-cap.sh" /usr/local/bin/gpu-cap.sh
@@ -58,7 +84,7 @@ install -m 644 "$M"/systemd/*.service /etc/systemd/system/
 install -m 755 "$M/kebab-modem" /usr/local/sbin/kebab-modem
 install -m 755 "$M/kebab-uim-provision" /usr/local/sbin/kebab-uim-provision
 for b in tqftpserv-sdx55 mhi_efs_sync; do
-	[ -x "$PRE/$b" ] && install -m 755 "$PRE/$b" /usr/local/bin/$b
+	if [ -x "$PRE/$b" ]; then install -m 755 "$PRE/$b" /usr/local/bin/$b; fi
 done
 udevadm control --reload 2>/dev/null || true
 
@@ -67,16 +93,6 @@ systemctl daemon-reload
 systemctl enable mark-boot-successful gpu-cap screen-idle kebab-dash llama-server
 qbootctl -m && qbootctl
 
-if [ ! -e /etc/netplan/30-wifi.yaml ]; then
-	say "Wi-Fi (optional)"
-	printf 'SSID (empty to skip): '; read -r ssid
-	if [ -n "$ssid" ]; then
-		stty -echo; printf 'Password: '; read -r psk; stty echo; echo
-		umask 077
-		printf 'network:\n  version: 2\n  wifis:\n    wlp1s0:\n      dhcp4: true\n      access-points:\n        "%s":\n          password: "%s"\n' "$ssid" "$psk" > /etc/netplan/30-wifi.yaml
-		netplan apply && ip -br a show wlp1s0
-	fi
-fi
 
 mkdir -p /var/lib/kebab && date > /var/lib/kebab/firstboot.done
 say "Done. llama-server starts once /opt/llama/cpu and the model exist (docs/llm.md)."

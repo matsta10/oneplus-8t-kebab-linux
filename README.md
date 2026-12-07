@@ -1,6 +1,6 @@
 # Mainline Linux on the OnePlus 8T (kebab)
 
-Debian 13 (trixie, via Armbian) on a 7.2 mainline-based kernel, for running an unlocked OnePlus 8T as a small always-on server. It boots from the phone's normal boot partition, keeps the stock bootloader and overlays, and installs with one script from a Linux or Mac computer.
+Debian 13 (trixie) on a 7.2 mainline-based kernel, for running an unlocked OnePlus 8T as a small always-on server. The root filesystem is Armbian's official image for this phone; this project adds the kernel, a boot image that works with the stock bootloader and overlays, and the setup on top. One script on a Linux or Mac computer downloads, checks and flashes everything.
 
 This came out of turning one 8T into a local LLM box. Everything here has been tested on that one phone. Treat it as a hobby project, not a product.
 
@@ -16,7 +16,7 @@ The tested phone reports project 19805 and runs OxygenOS 14 firmware. The boot i
 
 | Area | State |
 |---|---|
-| Boot | From `boot_a` with the stock `dtbo`, root filesystem on `userdata`. Same kernel in both slots |
+| Boot | From `boot_a` with the stock `dtbo`, Armbian's root filesystem on `userdata` |
 | Display | Framebuffer console and the pixel dashboard on the 1080×2400 panel; backlight off after 60 s idle, touch or a key wakes it |
 | Touch, buttons | Work. A short press of the power key only wakes the screen; a long press powers off |
 | GPU | Adreno 650 with Mesa Turnip (Vulkan), 305 to 925 MHz |
@@ -29,7 +29,7 @@ The tested phone reports project 19805 and runs OxygenOS 14 firmware. The boot i
 
 ## What does not work, or is untested
 
-- The full install (`install.sh`, `kebab-firstboot`, `update.sh`) has not yet been run end to end on a wiped phone. Each piece was checked separately, and `install.sh --dry-run` works. Prebuilt images will go up as a release once that test is done.
+- The full install (`install.sh`, the bootstrap, `kebab-update`) has not yet been run end to end on a wiped phone. The kernel, boot image and services are what runs on the test phone, and `install.sh --dry-run` works against the real downloads, but the sequence as a whole is untested.
 - Calls, SMS and mobile data (see the modem doc for what is missing).
 - Cameras.
 - Audio has not been set up or tested.
@@ -44,9 +44,8 @@ The tested phone reports project 19805 and runs OxygenOS 14 firmware. The boot i
 You need:
 
 - an unlocked 8T (below);
-- a Linux or macOS computer with Android platform-tools (`fastboot`) and `xz`;
-- a USB-C data cable;
-- the release files: `kebab-boot-7.2.0-kebab-v8.img`, `kebab-rootfs-trixie.img.xz` and `SHA256SUMS`.
+- a Linux or macOS computer with `curl`, `xz`, `ssh` and Android platform-tools (`fastboot`); `gpg` is optional;
+- a USB-C data cable and about 7 GB of free disk space.
 
 **Installing erases everything on the phone and Android will be gone.** To go back to Android later, OnePlus's MSM Download Tool restores stock firmware.
 
@@ -59,66 +58,90 @@ adb reboot bootloader
 fastboot oem unlock        # confirm on the phone; this wipes it
 ```
 
-### 2. Run the installer
+### 2. Flash
 
-Put the phone in fastboot mode (it is already there after unlocking; otherwise hold volume up + volume down + power) and connect it. In the folder with the release files:
+Put the phone in fastboot mode (it is already there after unlocking; otherwise hold volume up + volume down + power) and connect it. Get `install.sh` from this repo, then:
 
 ```sh
-./install.sh --dry-run     # checks everything, writes nothing
+./install.sh --dry-run     # downloads and checks everything, writes nothing
 ./install.sh
 ```
 
 The script:
 
-1. checks for `fastboot` and `xz`;
-2. checks the sha256 of the boot image and the root filesystem against `SHA256SUMS`;
-3. checks the phone: platform `kona`, bootloader unlocked, two slots, a 96 MiB `boot_a`. Fastboot cannot tell an 8T from other kona phones, so it also asks for the model number;
+1. downloads this project's release into `./kebab-install/` (the boot image, the kernel modules, a small bootstrap bundle and `SHA256SUMS`) and checks each file's sha256;
+2. downloads Armbian's trixie minimal root filesystem for `oneplus-kebab` from [dl.armbian.com](https://dl.armbian.com/oneplus-kebab/archive/) with its `.sha` and `.asc` files, and checks it (see Checks below). `--armbian latest` picks the newest trixie minimal image there, and `--armbian <name>` a specific one;
+3. checks the phone: platform `kona`, bootloader unlocked, two slots, a 96 MiB `boot_a`. Fastboot cannot tell an 8T from other kona phones, so it also asks for the model number. If the phone currently runs from slot B it stops and asks you to choose a slot with `--slot`;
 4. shows exactly what it will write and waits until you type `ERASE`;
-5. unpacks the root filesystem to a temporary file;
-6. flashes the boot image to `boot_a` and `boot_b`, the root filesystem to `userdata`, makes the current slot active again and reboots.
+5. flashes the kebab-v8 boot image to `boot_a` and the root filesystem to `userdata`, makes slot A active and reboots.
 
-It never touches `dtbo`, `vbmeta`, `recovery`, the modem partitions or `persist`.
+It never writes `boot_b`, `dtbo`, `vbmeta`, `recovery`, the modem partitions or `persist`. Files already in `./kebab-install/` are reused, so a second run does not download them again.
 
 On macOS, large `fastboot` transfers sometimes fail with IOKit errors (`e00002ed` and similar). If that happens, use another cable or port, or a Linux computer, and run the script again.
 
-### 3. First boot
+### 3. Bootstrap over USB
 
-The first boot takes a minute or two. Leave the cable in; the phone appears as a USB network adapter.
+The first boot takes a minute or two while Armbian's first-run service grows the filesystem. The screen can stay on the boot logo until the next step. Leave the cable in. Armbian's kebab support package (`armbian-bsp-cli-oneplus-kebab-current`) starts a USB network gadget at boot: its `usbgadget-rndis.service` gives the phone 172.16.42.1, and `unudhcpd` hands your computer 172.16.42.2.
+
+The phone has no Wi-Fi yet at this point, because the Wi-Fi driver is one of the kernel modules that still has to be installed. So the computer copies the files over:
 
 ```sh
-ssh root@172.16.42.1         # password 1234; you must change it straight away
-kebab-firstboot
+./install.sh --bootstrap
 ```
 
-`kebab-firstboot`:
+This logs in as root (Armbian's default password is `1234`), copies the release files to `/root/kebab-install/` on the phone, checks their sha256 there and runs `kebab/bootstrap.sh`, which:
 
-- checks the phone's project id;
-- refuses to continue while root still has the default password, then turns off Armbian's console autologin;
-- copies the DSP and video firmware from the phone's own modem partition into place (no firmware ships in this repo);
-- installs the boot-slot service, GPU clock cap, screen blanking, power key setting and dashboard;
-- installs the LLM server units and the modem tools without enabling the modem;
-- asks for your Wi-Fi network and password and writes `/etc/netplan/30-wifi.yaml` (or copy `firstboot/etc/30-wifi.yaml.example` there yourself).
+1. makes you set a new root password before anything else, and skips Armbian's own first-login wizard (run `armbian-config` later for locale, time zone or a normal user);
+2. installs the kebab-v8 modules into `/usr/lib/modules` (never with `tar -C /`, which breaks merged-usr systems) using the same code as `kebab-update`, and writes the boot image to `boot_a` only if it is not already there;
+3. loads the Wi-Fi driver and runs `kebab-firstboot`, which:
+   - asks for your Wi-Fi network and password (stored in `/etc/netplan/30-wifi.yaml`, readable only by root);
+   - stops Armbian's kernel hook from writing its own kernel to `boot_b` (see below);
+   - links the GPU firmware and copies the DSP firmware from the phone's own modem partition (no firmware ships in this repo);
+   - installs the boot-slot service, GPU clock cap, screen blanking, power key setting, dashboard, LLM server units and the modem tools (the modem stays off);
+4. marks the slot good with `qbootctl` and offers to reboot.
 
-If you plan to use the modem, run `kebab-modem backup` next and copy the result off the phone. It holds your IMEI and RF calibration, so keep it private.
+If the phone already has network some other way, the same bootstrap can run on the phone directly:
+
+```sh
+cd /root && curl -fL --remote-name-all https://github.com/matsta10/oneplus-8t-kebab-linux/releases/download/v8/{SHA256SUMS,kebab-boot-7.2.0-kebab-v8.img,modules-7.2.0-kebab-v8.tgz,kebab-bootstrap-v8.tar.gz} \
+  && sha256sum -c --ignore-missing SHA256SUMS && tar xzf kebab-bootstrap-v8.tar.gz && sh kebab/bootstrap.sh /root
+```
+
+If you plan to use the modem, run `kebab-modem backup` afterwards and copy the result off the phone. It holds your IMEI and RF calibration, so keep it private.
+
+### Checks
+
+Every release file is checked against the release's `SHA256SUMS`. The Armbian root filesystem is checked against Armbian's `.sha` file and, for the default version, against a sha256 pinned in `install.sh`. If `gpg` is installed, the script also fetches Armbian's image signing key (fingerprint `DF00FAF1C577104B50BF1D0093D6889F9F0E78D5`) from keyserver.ubuntu.com and checks the `.asc` signature. For `Armbian_26.11.3_Oneplus-kebab_trixie_current_6.18.65_minimal.rootfs.img.xz` that signature does not verify, against either the compressed or the unpacked file, even though the sha256 matches Armbian's `.sha`. The script reports it and relies on the pinned sha256 for that version; for any other version with a bad signature it asks before going on.
+
+## Why not Armbian's own boot image
+
+Armbian publishes a boot image next to the root filesystem, and its instructions flash it to `boot_b`. On the test phone (OxygenOS 14 firmware) Armbian's 6.18 kernel never booted:
+
+- Armbian's image is an Android boot image with header version 0 and the device tree glued to the end of the kernel. This phone's bootloader expects header version 2 with a separate device tree section.
+- With the stock `dtbo` in place, the bootloader applies OnePlus's overlay to the device tree. A mainline device tree without the matching labels makes that fail and the phone stays in fastboot. The kebab-v8 image carries the labels (see `kernel/README.md`).
+- On slot B with `dtbo_b` erased, both a 7.2 kernel and Armbian's 6.18 kernel (repacked as header version 2) started and then died without any output.
+- The phone's logs since the root filesystem was created show only the 7.2 kebab kernels booting, never 6.18.
+
+The working combination on this phone is slot A, the stock `dtbo_a` and the kebab-v8 boot image, so that is what the installer writes. Armbian's root filesystem does not care which kernel starts it: the boot image's small ramdisk mounts the partition called `userdata` and starts its `/sbin/init`.
+
+Armbian's kernel package also has a hook (`zz-update-abl-kernel`) that writes Armbian's kernel to the partition named in `/boot/armbianEnv.txt` (`boot_b`) on every kernel package upgrade. The bootstrap blanks that name, so the hook does nothing, and holds Armbian's kernel packages.
 
 ## Why it does not end up in recovery
 
-The 8T is an A/B phone. The bootloader (ABL) counts boots of a slot that has not been marked successful. When the count runs out it marks that slot unbootable and switches to the other one. On a phone that used to run Android, the other slot still has Android's kernel, which cannot find its data partition and drops into Android recovery. That is the boot loop people hit.
+The 8T is an A/B phone. The bootloader (ABL) counts boots of a slot that has not been marked successful. When the count runs out it marks that slot unbootable and switches to the other one. Slot B still holds Android's boot image, which cannot find its data partition on a Linux root filesystem and drops into Android recovery. That is the boot loop people hit.
 
-This setup avoids it in two ways:
+Here slot A is marked good on every boot, from the very first one: Armbian's image already enables `qbootctl.service`, and the bootstrap adds `mark-boot-successful.service`. Both run `qbootctl -m`.
 
-- `mark-boot-successful.service` runs `qbootctl -m` on every boot, so the running slot is always marked good;
-- both `boot_a` and `boot_b` hold the Linux kernel, so a fallback still boots Linux.
-
-`qbootctl` with no arguments shows the state of both slots.
+`boot_b` is left as it is on purpose. Our boot image has only been tested on slot A, and slot B on the test phone died silently even with kernels that worked on A. If slot A ever fails seven times in a row and you land in Android recovery, that is the sign to go back to fastboot and flash `boot_a` again. `qbootctl` with no arguments shows the state of both slots.
 
 ## If it does not boot
 
 - **Force a restart:** hold power + volume up.
 - **Fastboot mode:** hold volume up + volume down + power.
+- **Android recovery appeared:** choose reboot to bootloader, then `fastboot flash boot_a kebab-install/kebab-boot-7.2.0-kebab-v8.img`, `fastboot set_active a`, `fastboot reboot`.
 - **Black screen with the modem link on:** from fastboot, `fastboot boot kebab-boot-7.2.0-kebab-v8-nomodem.img` starts the same kernel once without the modem PCIe link. It writes nothing.
-- **Root filesystem will not mount:** the ramdisk does not reboot; it starts USB networking at 172.16.42.1 so you can see the phone is alive. Re-run `install.sh`.
-- **A kernel update went wrong:** the previous kernel is in the other slot. `fastboot set_active b` (or `a`) and reboot, or restore the backup that `kebab-update` saved in `/var/lib/kebab/boot-backup/`.
+- **Root filesystem will not mount:** the ramdisk does not reboot; it starts USB networking at 172.16.42.1 so you can see the phone is alive. Run `install.sh` again.
+- **A kernel update went wrong:** flash the previous boot image to `boot_a` from fastboot. `kebab-update` keeps copies of the last three in `/var/lib/kebab/boot-backup/` on the phone; copy them to your computer while the phone still works.
 
 ## Updates
 
@@ -132,7 +155,7 @@ kebab-update               # or: kebab-update <tag>
 reboot
 ```
 
-`kebab-update` downloads the boot image and modules, checks their sha256, saves a copy of the running boot partition, installs the modules under `/usr/lib/modules`, copies the old kernel to the other slot, writes the new one to the current slot (`boot_a` normally) with `dd`, reads it back and re-arms the slot with `qbootctl`. If the new kernel never comes up, ABL falls back to the old one after its retries run out.
+`kebab-update` downloads the boot image and modules, checks their sha256, installs the modules under `/usr/lib/modules`, saves a copy of the current boot partition, writes the new image to the current slot (`boot_a` normally) with `dd`, reads it back and re-arms the slot with `qbootctl`. It never writes the other slot. The bootstrap runs the same script with `--from` on the files it was given.
 
 ## Local LLMs
 
@@ -158,14 +181,15 @@ The screen shows a dashboard (`dash/`) with the server's speed, GPU load and clo
 
 | Path | What |
 |---|---|
-| `install.sh` | host-side installer (fastboot) |
+| `install.sh` | host-side installer: downloads, checks, flashes, then runs the bootstrap over USB |
+| `bootstrap.sh` | first setup on the phone (password, modules, Wi-Fi, `kebab-firstboot`) |
 | `update.sh` | on-phone kernel updater, installed as `kebab-update` |
 | `firstboot/` | `kebab-firstboot`, firmware extraction, systemd units, modem tools |
 | `kernel/` | patch series, `.config`, boot image and ramdisk scripts |
 | `dash/` | the screen dashboard (Rust and bash) |
 | `llm/patches/` | llama.cpp and Mesa patches |
 | `docs/` | charging, modem and LLM notes |
-| `release/` | what goes in a GitHub release and how to build each file |
+| `release/` | what goes in a GitHub release, how to build each file, and an optional custom root filesystem |
 
 ## Credits
 
@@ -180,7 +204,7 @@ This builds directly on other people's work:
 - [Clap404/pmos-xiaomi-apollo](https://github.com/Clap404/pmos-xiaomi-apollo): the SDX55 bring-up on another SM8250 phone and the ModemManager patches.
 - [armada-os/armada](https://github.com/armada-os/armada) and [ROCKNIX](https://github.com/ROCKNIX/distribution): SM8250 GPU tuning and GMU fixes.
 - [naughtyGitCat/armbian-oneplus-kebab](https://github.com/naughtyGitCat/armbian-oneplus-kebab): Armbian on kebab notes.
-- [Armbian](https://www.armbian.com/oneplus-kebab/): the `oneplus-kebab` board in [armbian/build](https://github.com/armbian/build), maintained by amazingfate, which the root filesystem is built from.
+- [Armbian](https://www.armbian.com/oneplus-kebab/): the `oneplus-kebab` board in [armbian/build](https://github.com/armbian/build), maintained by amazingfate. The root filesystem is Armbian's official image.
 - [LineageOS/android_kernel_oneplus_sm8250](https://github.com/LineageOS/android_kernel_oneplus_sm8250): the reference for every MP2650 register value.
 - Teguh Sobirin, for the mainline PM8150B charger driver.
 - [linux-msm](https://github.com/linux-msm): `qrtr`, `tqftpserv` and [`qbootctl`](https://github.com/linux-msm/qbootctl).
