@@ -26,12 +26,15 @@ Not tested: a SIM, putting the modem online, network registration, data, SMS and
 
 `rmtfs` is not needed. It serves modems that share memory with the SoC; the PCIe SDX55 uses TFTP over QRTR instead.
 
-Build the two programs on an arm64 Debian trixie machine (or take them from the release):
+## Build the helpers
+
+`tqftpserv-sdx55` and `mhi_efs_sync` are not in the v8 release or the bootstrap bundle. Building them is a required step before `kebab-modem install`, which stops with a pointer here if they are missing. Build on the phone once it has network, or on any arm64 Debian trixie machine and copy the two files over. The commit below is the one the tested binaries came from:
 
 ```sh
-apt install build-essential libqrtr-dev libzstd-dev
+apt install build-essential git libqrtr-dev libzstd-dev
 git clone https://github.com/jfbobier/Oneplus-8T-kebab-pmos-bringup kebab
-cd kebab/packages/tqftpserv-sdx55
+cd kebab && git checkout f3dba2e8c08d106fc20d77f1c274a0aaf36504a8
+cd packages/tqftpserv-sdx55
 gcc -O2 -DHAVE_ZSTD -o tqftpserv-sdx55 tqftpserv.c translate.c zstd-decompress.c -I. -lqrtr -lzstd
 cd ../kebab-modem-tools && gcc -O2 -o mhi_efs_sync mhi_efs_sync.c
 install -m 755 ../tqftpserv-sdx55/tqftpserv-sdx55 mhi_efs_sync /usr/local/bin/
@@ -52,8 +55,10 @@ in place (the service does this after mounting the partition read only), the ban
 All firmware comes from the phone's own partitions; nothing proprietary ships in this repo.
 
 ```sh
-kebab-modem backup     # copies modem, EFS, NV and persist partitions to /root/modem-backup-*
-kebab-modem install    # firmware from modem_<slot>, EFS images into /lib/firmware/sdx55m
+kebab-modem backup     # copies modem, EFS, NV and persist partitions to /root/modem-backup-*,
+                       # checks each copy's size and checksum, then marks it COMPLETE
+kebab-modem install    # needs a COMPLETE backup and the two helpers; firmware from
+                       # modem_<slot>, EFS images into /lib/firmware/sdx55m
 kebab-modem start      # starts the services, loads MHI, waits for mission mode
 kebab-modem status     # IMEI masked, bands, networks, SIM state
 kebab-modem stop

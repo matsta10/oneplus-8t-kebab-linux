@@ -9,7 +9,7 @@
 # (inumineq/omamobile-instantnoodlep, derekross/omamobile#808).
 #
 # Needs: dtc, fdtput, fdtget (device-tree-compiler), mkbootimg (Debian package
-# "mkbootimg", or set MKBOOTIMG=/path/to/mkbootimg.py).
+# "mkbootimg", or set MKBOOTIMG to the path of an executable mkbootimg.py).
 set -eu
 KIMG=$1 BASE_DTB=$2 RAMDISK=$3 OUT=${4:-kebab-boot.img}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -50,7 +50,7 @@ fi
 
 # No root= on purpose: the minisw ramdisk finds the "userdata" partition by
 # name and switch_roots into it.
-$MKBOOTIMG --header_version 2 --pagesize 4096 --base 0 \
+"$MKBOOTIMG" --header_version 2 --pagesize 4096 --base 0 \
 	--kernel_offset 0x8000 --ramdisk_offset 0x1000000 --dtb_offset 0x1f00000 \
 	--tags_offset 0x100 --kernel "$KIMG" --dtb "$DTB" --ramdisk "$RAMDISK" \
 	--cmdline "console=tty0 loglevel=4 clk_ignore_unused pd_ignore_unused panic=0" \

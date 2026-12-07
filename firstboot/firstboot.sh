@@ -85,8 +85,24 @@ say "Armbian's kernel hook"
 # That kernel does not boot on this phone's bootloader, and this setup does not
 # use it. The kebab ramdisk already blanks the label at every boot; do it here
 # too for phones started another way, and hold the packages.
-sed -i 's/^abl_boot_partition_label=.*/abl_boot_partition_label=/' /boot/armbianEnv.txt 2>/dev/null || true
-apt-mark hold linux-image-current-sm8250 linux-dtb-current-sm8250 >/dev/null 2>&1 || true
+ENV=/boot/armbianEnv.txt
+if [ -f $ENV ]; then
+	sed -i 's/^[[:space:]]*abl_boot_partition_label=.*/abl_boot_partition_label=/' $ENV
+	# The hook sources this file, so the last assignment is the one that counts.
+	lab=$(sed -n 's/^[[:space:]]*abl_boot_partition_label=//p' $ENV | tail -1 | tr -d ' \t"'"'"'')
+	[ -z "$lab" ] || { echo "ERROR: $ENV still sets abl_boot_partition_label=$lab."; \
+		echo "Fix: edit $ENV so the line reads exactly 'abl_boot_partition_label=', then run kebab-firstboot again."; exit 1; }
+	echo "abl_boot_partition_label is empty: Armbian's hook will not write a boot partition"
+else
+	echo "no $ENV: Armbian's hook cannot run (it needs that file)"
+fi
+for p in linux-image-current-sm8250 linux-dtb-current-sm8250; do
+	dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || continue
+	apt-mark hold "$p" >/dev/null
+	apt-mark showhold | grep -qx "$p" || { echo "ERROR: could not hold $p."; \
+		echo "Fix: run 'apt-mark hold $p' by hand, then run kebab-firstboot again."; exit 1; }
+	echo "held $p"
+done
 
 say "Scripts and services"
 install -m 755 "$HERE/bin/gpu-cap.sh" /usr/local/bin/gpu-cap.sh

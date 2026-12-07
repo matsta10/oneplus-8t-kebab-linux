@@ -37,19 +37,29 @@ if mount -t ext4 $D /root; then
       cat /envtmp > $E && say "blanked abl_boot_partition_label in /boot/armbianEnv.txt"
     fi
   fi
-  ls /root/sbin/init > /dev/tty0 2>&1
-  umount /sys; umount /proc
-  mount -t devtmpfs devtmpfs /root/dev 2>/dev/null
-  exec run-init /root /sbin/init
+  # /sbin/init is usually a symlink into the new root, so test the link itself.
+  if [ -e /root/sbin/init ] || [ -L /root/sbin/init ]; then
+    ls -l /root/sbin/init > /dev/tty0 2>&1
+    umount /sys; umount /proc
+    mount -t devtmpfs devtmpfs /root/dev 2>/dev/null
+    # exec does not return: if run-init itself fails, the kernel stops here.
+    exec run-init /root /sbin/init
+  fi
+  say "userdata is mounted but has no /sbin/init (not a Linux root filesystem?)"
+else
+  say "mounting userdata ($D) failed"
 fi
-say "mount failed - USB debug mode"
+say "USB debug mode"
 mount -t configfs configfs /sys/kernel/config
 G=/sys/kernel/config/usb_gadget/kebab
 mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/ncm.usb0
 echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct
 echo ncm > $G/configs/c.1/strings/0x409/configuration
 ln -s $G/functions/ncm.usb0 $G/configs/c.1/
-ls /sys/class/udc > $G/UDC
+# Bind exactly one USB device controller: the first one listed.
+UDC=""
+for u in /sys/class/udc/*; do [ -e "$u" ] && { UDC=${u##*/}; break; }; done
+if [ -n "$UDC" ]; then echo $UDC > $G/UDC; else say "no USB device controller found"; fi
 ipconfig ip=172.16.42.1::0.0.0.0:255.255.255.0::usb0:none
 # No DHCP server in this ramdisk: tell the user how to reach the phone.
 say "phone is 172.16.42.1 on the USB network; give the computer an address by hand:"

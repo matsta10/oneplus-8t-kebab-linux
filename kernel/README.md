@@ -15,7 +15,7 @@ The kernel is Anmol Verma's OnePlus 8T tree ([oianmol/linux-omamobile](https://g
 
 ## Build
 
-On an aarch64 Debian host (or cross-compile with `ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-`):
+On an aarch64 Debian host (or cross-compile with `ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-`), starting in the top folder of this repo:
 
 ```sh
 git clone -b kebab-sm8250-7.2 https://github.com/oianmol/linux-omamobile linux
@@ -25,18 +25,21 @@ cp ../kernel/config-7.2.0-kebab-v8 .config
 make olddefconfig
 make -j"$(nproc)" Image.gz modules dtbs
 make INSTALL_MOD_PATH="$PWD/mods" INSTALL_MOD_STRIP=1 modules_install
-tar czf modules-7.2.0-kebab-v8.tgz -C mods lib      # tarball root must be lib/
+rm -f mods/lib/modules/*/build mods/lib/modules/*/source   # kebab-update refuses links
+tar czf ../modules-7.2.0-kebab-v8.tgz --owner=0 --group=0 -C mods lib   # root must be lib/
+cd ..
 ```
 
 ## Boot image
 
 ```sh
+# still in the top folder of this repo
 kernel/build-minisw.sh minisw.cpio.gz
 kernel/build-bootimg.sh linux/arch/arm64/boot/Image.gz \
     linux/arch/arm64/boot/dts/qcom/sm8250-oneplus-kebab.dtb minisw.cpio.gz kebab-boot-7.2.0-kebab-v8.img
 ```
 
-The v8 release images were built this way on macOS, from the v8 `Image.gz`, the kernel-built DTB and a ramdisk from `build-minisw.sh`: sha256 `3441cb16bcc711650b9d5a099e0c598b61aae512a870591049789be8904b167f`, and `0026d2a9446604877bb3a9476989cb5107b2119d05eabe01d3cc8022d567a28c` for the no-modem one (`NOMODEM=1`). The script also reproduces the image on the test phone (`16a49cc5…`, `3cd58e22…` without the modem) byte for byte when given that phone's older ramdisk, which lacked `umount` and the `armbianEnv.txt` step. The cpio is written in a fixed order, with root ownership and fixed timestamps. Built with GNU cpio it is reproducible; with macOS's bsdtar the files are the same but inode numbers in the archive differ, and so does the image hash.
+The v8 release images were built this way on macOS, from the v8 `Image.gz`, the kernel-built DTB and a ramdisk from `build-minisw.sh`: sha256 `db45ee78f195fde040c22812609ca1f549fa75420288dacbda0374461933fd07`, and `8fa275cea9cb2b5383b5c190a084a80b11bb8ff1793c926aab2ef2745c1c7294` for the no-modem one (`NOMODEM=1`). The script also reproduces the image on the test phone (`16a49cc5…`, `3cd58e22…` without the modem) byte for byte when given that phone's older ramdisk, which lacked `umount` and the `armbianEnv.txt` step. The cpio is written in a fixed order, with root ownership and fixed timestamps. Built with GNU cpio it is reproducible; with macOS's bsdtar the files are the same but inode numbers in the archive differ, and so does the image hash.
 
 Three things about the image matter on this phone:
 

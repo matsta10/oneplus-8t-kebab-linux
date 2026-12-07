@@ -26,7 +26,7 @@ RELEASE=v8
 # sha256 of each release's SHA256SUMS, so a changed release on GitHub is caught.
 pin_release() {
 	case $1 in
-	v8) echo 21c6854901c23f08ca0d081d39a236ccc22604751bab25d19a7b58c9bf2e5483 ;;
+	v8) echo 917236b9fbde639a85e9f36909f7b02e67fdbe592730a091df10c2000ea34338 ;;
 	esac
 }
 ARMBIAN_BASE=${ARMBIAN_BASE:-https://dl.armbian.com/oneplus-kebab/archive}
@@ -157,50 +157,100 @@ if [ "$ARMBIAN" = "$PIN_ARMBIAN" ]; then
 	[ "$got" = "$PIN_SHA" ] || die "$RFS does not match the sha256 pinned in install.sh"
 	PINNED=1; echo "  sha256 matches the value pinned in install.sh"
 fi
-GPG=none
-if command -v gpg >/dev/null && [ -s "$DIR/$RFS.asc" ]; then
+# Signature: the signer's primary key fingerprint must be Armbian's, read from
+# gpg's machine-readable status output.
+GPG=nogpg
+if ! command -v gpg >/dev/null; then GPG=nogpg
+elif [ ! -s "$DIR/$RFS.asc" ]; then GPG=noasc
+else
 	G=$(mktemp -d); trap 'rm -rf "$G"' EXIT
-	if curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$ARMBIAN_FPR" | GNUPGHOME=$G gpg -q --import 2>/dev/null &&
-		GNUPGHOME=$G gpg --list-keys --with-colons 2>/dev/null | grep -q "^fpr:*$ARMBIAN_FPR:"; then
-		if GNUPGHOME=$G gpg --verify "$DIR/$RFS.asc" "$DIR/$RFS" 2>/dev/null; then GPG=good; else GPG=bad; fi
+	if curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$ARMBIAN_FPR" | GNUPGHOME=$G gpg -q --import 2>/dev/null; then
+		GNUPGHOME=$G gpg --status-fd 1 --verify "$DIR/$RFS.asc" "$DIR/$RFS" 2>/dev/null > "$G/status" || true
+		if grep -q '^\[GNUPG:\] GOODSIG ' "$G/status" &&
+			awk -v f="$ARMBIAN_FPR" '$2 == "VALIDSIG" && ($3 == f || $NF == f) { ok = 1 } END { exit !ok }' "$G/status"; then
+			GPG=good
+		else
+			GPG=bad
+		fi
 	else
 		GPG=nokey
 	fi
 fi
 case $GPG in
-good) echo "  Armbian's signature: good" ;;
-none) echo "  gpg not installed (or no .asc): signature not checked" ;;
-nokey) echo "  could not fetch Armbian's signing key: signature not checked" ;;
-bad)
-	echo "  WARNING: Armbian's .asc signature does NOT verify for this file."
-	if [ $PINNED = 1 ]; then
-		echo "  This is known for $PIN_ARMBIAN; the sha256 pin above is the check that counts."
-	elif [ $DRY = 0 ]; then
-		printf '  Type YES to use it anyway: '; read -r a || a=; [ "$a" = YES ] || die "stopped"
-	fi ;;
+good) echo "  Armbian's signature: good (key $ARMBIAN_FPR)" ;;
+nogpg) echo "  signature NOT checked: gpg is not installed" ;;
+noasc) echo "  signature NOT checked: no .asc file" ;;
+nokey) echo "  signature NOT checked: could not fetch Armbian's key from keyserver.ubuntu.com" ;;
+bad) echo "  WARNING: Armbian's .asc signature does NOT verify for this file." ;;
 esac
+if [ $GPG != good ]; then
+	if [ $PINNED = 1 ]; then
+		echo "  For $PIN_ARMBIAN the sha256 pin above is the check that counts (its .asc is known not to verify)."
+	elif [ $DRY = 1 ]; then
+		echo "  (dry run) the real run will ask you to type YES to use this unverified image"
+	else
+		printf '  This image has no pinned checksum and no good signature. Type YES to use it anyway: '
+		read -r a || a=; [ "$a" = YES ] || die "stopped"
+	fi
+fi
 
-step 3 "Phone"
-var() { fastboot getvar "$1" 2>&1 | sed -n "s/^$1: *//p" | head -1 | tr -d '\r'; }
+step 3 "Unpack the root filesystem"
+IMG=$DIR/${RFS%.xz}
+ext4() { [ "$(od -An -tx1 -j1080 -N2 "$1" | tr -d ' \n')" = 53ef ]; }
+if [ -s "$IMG" ] && [ -s "$IMG.ok" ] && [ "$(cat "$IMG.ok")" = "$got" ] && ext4 "$IMG"; then
+	echo "  have ${RFS%.xz} (unpacked from the checked .xz)"
+	IMGSZ=$(wc -c < "$IMG" | tr -d ' ')
+elif [ $DRY = 1 ]; then
+	echo "  (dry run) xz -dc $RFS > ${RFS%.xz}   (not unpacked in a dry run)"
+	IMGSZ=$(xz --robot -l "$DIR/$RFS" 2>/dev/null | awk '$1 == "totals" { print $5 }')
+else
+	command -v xz >/dev/null || die "xz not found"
+	rm -f "$IMG" "$IMG.ok"
+	xz -dc "$DIR/$RFS" > "$IMG.tmp" || { rm -f "$IMG.tmp"; die "unpacking $RFS failed"; }
+	ext4 "$IMG.tmp" || { rm -f "$IMG.tmp"; die "unpacked file is not an ext4 filesystem"; }
+	mv "$IMG.tmp" "$IMG" && echo "$got" > "$IMG.ok"
+	IMGSZ=$(wc -c < "$IMG" | tr -d ' ')
+fi
+BOOTSZ=$(wc -c < "$DIR/$BOOT" | tr -d ' ')
+echo "  boot image $BOOTSZ bytes, root filesystem ${IMGSZ:-?} bytes"
+
+step 4 "Phone"
+# Every fastboot command goes to the one phone found here, by serial number.
+SER=''
+fb() { fastboot -s "$SER" "$@"; }
+var() { fb getvar "$1" 2>&1 | tr -d '\r' | sed -n "s/^\(([a-z]*) \)\{0,1\}$1: *//p" | head -1; }
+num() {	# hex or decimal size -> decimal, empty if malformed
+	case $1 in
+	0x*|0X*) case ${1#0[xX]} in *[!0-9a-fA-F]*|'') ;; *) printf '%d' "$1" ;; esac ;;
+	*[!0-9]*|'') ;;
+	*) echo "$1" ;;
+	esac
+}
+PHONE_OK=0
 if [ $DRY = 1 ] && ! command -v fastboot >/dev/null; then
 	echo "  fastboot not installed; dry run continues without device checks"; CUR=$SLOT
 else
 	command -v fastboot >/dev/null || die "fastboot not found (Android platform-tools)"
-	n=$(fastboot devices | grep -c fastboot || true)
+	n=$(fastboot devices | awk '$2 == "fastboot"' | wc -l | tr -d ' ')
 	if [ "$n" = 0 ] && [ $DRY = 1 ]; then
 		echo "  no phone in fastboot; dry run continues without device checks"; CUR=$SLOT
 	else
 		[ "$n" = 1 ] || die "expected exactly one device in fastboot mode, found $n"
+		SER=$(fastboot devices | awk '$2 == "fastboot" { print $1 }')
 		product=$(var product); unlocked=$(var unlocked); slots=$(var slot-count)
-		bootsz=$(var "partition-size:boot_$SLOT"); udsz=$(var partition-size:userdata)
+		bootsz=$(num "$(var "partition-size:boot_$SLOT")"); udsz=$(num "$(var partition-size:userdata)")
 		CUR=$(var current-slot); CUR=${CUR#_}
-		echo "  product=$product unlocked=$unlocked slot-count=$slots current-slot=$CUR boot_$SLOT=$bootsz"
+		echo "  product=$product unlocked=$unlocked slot-count=$slots current-slot=$CUR"
+		echo "  boot_$SLOT=${bootsz:-?} bytes, userdata=${udsz:-?} bytes"
 		[ "$product" = kona ] || die "product is '$product'; a OnePlus 8T reports 'kona'"
 		[ "$unlocked" = yes ] || die "bootloader is locked: unlock it first (see README)"
 		[ "$slots" = 2 ] || die "expected an A/B device"
-		[ "$bootsz" = 0x6000000 ] || die "boot_$SLOT is $bootsz, expected 0x6000000 (96 MiB) on the 8T"
-		[ -n "$udsz" ] || die "no userdata partition reported"
+		[ "$bootsz" = 100663296 ] || die "boot_$SLOT is ${bootsz:-unknown} bytes, expected 100663296 (96 MiB) on the 8T"
+		[ -n "$udsz" ] || die "could not read the userdata partition size"
 		case $CUR in a|b) ;; *) die "could not read current-slot ($CUR)" ;; esac
+		[ "$BOOTSZ" -le "$bootsz" ] || die "boot image ($BOOTSZ bytes) does not fit boot_$SLOT"
+		[ -n "$IMGSZ" ] && [ "$IMGSZ" -le "$udsz" ] || die "root filesystem (${IMGSZ:-unknown} bytes) does not fit userdata ($udsz)"
+		PHONE_OK=1
 	fi
 fi
 if [ "$CUR" != "$SLOT" ]; then
@@ -213,39 +263,31 @@ printf '  Model number from the box or Settings > About (KB2001/KB2003/KB2005/KB
 read -r model || model=
 case $model in KB2001|KB2003|KB2005|KB2007) ;; *) die "this release is for the OnePlus 8T (KB200x) only" ;; esac
 
-step 4 "Plan"
+step 5 "Plan"
 cat <<EOF
   fastboot flash boot_$SLOT   $BOOT
-  fastboot flash userdata $RFS (unpacked; ERASES all data on the phone)
+  fastboot flash userdata ${RFS%.xz} (ERASES all data on the phone)
   fastboot set_active $SLOT
   fastboot reboot
 EOF
 if [ $DRY = 0 ]; then
+	[ $PHONE_OK = 1 ] || die "phone checks did not run"
 	printf 'This erases everything on the %s (OnePlus 8T) and replaces Android with Linux.\nType ERASE to continue: ' "$model"
 	read -r a || a=; [ "$a" = ERASE ] || die "stopped, nothing was written"
 fi
 
-step 5 "Unpack the root filesystem"
-IMG=$DIR/${RFS%.xz}
-ext4() { [ "$(od -An -tx1 -j1080 -N2 "$1" | tr -d ' \n')" = 53ef ]; }
-if [ -s "$IMG" ] && [ -s "$IMG.ok" ] && [ "$(cat "$IMG.ok")" = "$got" ] && ext4 "$IMG"; then
-	echo "  have ${RFS%.xz} (unpacked from the checked .xz)"
-elif [ $DRY = 1 ]; then
-	echo "  (dry run) xz -dc $RFS > ${RFS%.xz}"
-else
-	command -v xz >/dev/null || die "xz not found"
-	rm -f "$IMG" "$IMG.ok"
-	xz -dc "$DIR/$RFS" > "$IMG.tmp" || { rm -f "$IMG.tmp"; die "unpacking $RFS failed"; }
-	ext4 "$IMG.tmp" || { rm -f "$IMG.tmp"; die "unpacked file is not an ext4 filesystem"; }
-	mv "$IMG.tmp" "$IMG" && echo "$got" > "$IMG.ok"
-fi
-
 step 6 "Flash"
-run fastboot flash "boot_$SLOT" "$DIR/$BOOT"
-echo "  The root filesystem is about 5 GB; fastboot sends it in chunks. Do not unplug."
-run fastboot flash userdata "$IMG"
-run fastboot set_active "$SLOT"
-run fastboot reboot
+if [ $DRY = 1 ]; then
+	for c in "flash boot_$SLOT $DIR/$BOOT" "flash userdata $IMG" "set_active $SLOT" reboot; do
+		echo "  (dry run) fastboot -s <serial> $c"
+	done
+else
+	run fb flash "boot_$SLOT" "$DIR/$BOOT"
+	echo "  The root filesystem is about 5 GB; fastboot sends it in chunks. Do not unplug."
+	run fb flash userdata "$IMG"
+	run fb set_active "$SLOT"
+	run fb reboot
+fi
 
 step 7 "Next"
 cat <<EOF

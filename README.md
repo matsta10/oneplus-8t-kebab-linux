@@ -65,6 +65,17 @@ The first `adb` command makes the phone ask whether to trust this computer; acce
 
 **Installing erases everything on the phone and Android will be gone.** To go back to Android later, OnePlus's MSM Download Tool restores stock firmware.
 
+### 0. Preflight, before you unlock anything
+
+Unlocking wipes the phone, so first make sure the downloads and your computer's tools work. No phone is needed for this:
+
+```sh
+chmod +x install.sh        # only needed if you downloaded install.sh on its own
+./install.sh --dry-run
+```
+
+The dry run downloads about 1 GB into `./kebab-install/` (the real run reuses it), checks every checksum and Armbian's signature, and prints what it would flash. It writes nothing to any phone and works without `fastboot`. Fix anything it complains about before going on. Note your phone's model number now (Settings > About phone); the installer asks for it.
+
 ### 1. Unlock the bootloader
 
 On Android: Settings > About phone, tap the build number until Developer options appear, then turn on OEM unlocking and USB debugging there. Then:
@@ -81,19 +92,19 @@ After the wipe the phone restarts into Android's setup screens, not fastboot.
 Power the phone off, then hold volume up + volume down + power until fastboot mode appears, and connect it. In the cloned folder:
 
 ```sh
-./install.sh --dry-run     # downloads and checks everything; writes nothing to the phone
 ./install.sh
 ```
 
-The dry run still downloads about 1 GB into `./kebab-install/` (reused by the real run) and works without a phone or `fastboot`. Other options: `--dir DIR` to keep the downloads elsewhere, `--armbian latest` or `--armbian <file name>` for another Armbian image, `--help` for the rest.
+Other options: `--dir DIR` to keep the downloads elsewhere, `--armbian latest` or `--armbian <file name>` for another Armbian image, `--help` for the rest.
 
 The script:
 
 1. downloads this project's release into `./kebab-install/` (the boot image, the no-modem recovery boot image, the kernel modules, a small bootstrap bundle and `SHA256SUMS`), checks `SHA256SUMS` against a value pinned in `install.sh`, and checks each file's sha256;
 2. downloads Armbian's trixie minimal root filesystem for `oneplus-kebab` from [dl.armbian.com](https://dl.armbian.com/oneplus-kebab/archive/) with its `.sha` and `.asc` files, and checks it (see Checks below);
-3. checks the phone: platform `kona`, bootloader unlocked, two slots, a 96 MiB `boot_a`. Fastboot cannot tell an 8T from the OnePlus 8 or 8 Pro, which report the same platform, so it asks for the model number and repeats it in the final warning. Only go on if the phone really is an 8T;
-4. shows exactly what it will write and waits until you type `ERASE`;
-5. unpacks the root filesystem, checks it is an ext4 filesystem, flashes the kebab-v8 boot image to `boot_a` and the root filesystem to `userdata`, makes slot A active and reboots.
+3. unpacks the root filesystem and checks it is an ext4 filesystem;
+4. checks the phone: exactly one device in fastboot mode (every later fastboot command goes to that phone by serial number), platform `kona`, bootloader unlocked, two slots, a 96 MiB `boot_a`, and that the boot image and root filesystem fit their partitions. Fastboot cannot tell an 8T from the OnePlus 8 or 8 Pro, which report the same platform, so it asks for the model number and repeats it in the final warning. Only go on if the phone really is an 8T;
+5. shows exactly what it will write and waits until you type `ERASE`;
+6. flashes the kebab-v8 boot image to `boot_a` and the root filesystem to `userdata`, makes slot A active and reboots.
 
 It never writes `boot_b`, `dtbo`, `vbmeta`, `recovery`, the modem partitions or `persist`. Large files already in `./kebab-install/` are reused, so a second run does not download them again. If the phone currently runs from slot B, the script still makes slot A active and says so; `--slot b --i-know-slot-b-is-untested` writes `boot_b` instead, which has never been tested.
 
@@ -126,7 +137,7 @@ If the phone already has network some other way, the same bootstrap can run on t
 
 ```sh
 cd /root && curl -fL --remote-name-all https://github.com/matsta10/oneplus-8t-kebab-linux/releases/download/v8/{SHA256SUMS,kebab-boot-7.2.0-kebab-v8.img,modules-7.2.0-kebab-v8.tgz,kebab-bootstrap-v8.tar.gz} \
-  && echo "21c6854901c23f08ca0d081d39a236ccc22604751bab25d19a7b58c9bf2e5483  SHA256SUMS" | sha256sum -c \
+  && echo "917236b9fbde639a85e9f36909f7b02e67fdbe592730a091df10c2000ea34338  SHA256SUMS" | sha256sum -c \
   && sha256sum -c --ignore-missing SHA256SUMS && tar xzf kebab-bootstrap-v8.tar.gz && sh kebab/bootstrap.sh /root
 ```
 
@@ -136,7 +147,7 @@ If you plan to use the modem, run `kebab-modem backup` afterwards and copy the r
 
 ### Checks
 
-Every release file is checked against the release's `SHA256SUMS`, and that file against a sha256 pinned in `install.sh` for each release it knows. The Armbian root filesystem is checked against Armbian's `.sha` file and, for the default version, against a sha256 pinned in `install.sh`. If `gpg` is installed, the script also fetches Armbian's image signing key (fingerprint `DF00FAF1C577104B50BF1D0093D6889F9F0E78D5`) from keyserver.ubuntu.com and checks the `.asc` signature. For `Armbian_26.11.3_Oneplus-kebab_trixie_current_6.18.65_minimal.rootfs.img.xz` that signature does not verify, against either the compressed or the unpacked file, even though the sha256 matches Armbian's `.sha`. The script reports it and relies on the pinned sha256 for that version; for any other version with a bad signature it asks before going on.
+Every release file is checked against the release's `SHA256SUMS`, and that file against a sha256 pinned in `install.sh` for each release it knows. The Armbian root filesystem is checked against Armbian's `.sha` file and, for the default version, against a sha256 pinned in `install.sh`. If `gpg` is installed, the script also fetches Armbian's image signing key (fingerprint `DF00FAF1C577104B50BF1D0093D6889F9F0E78D5`) from keyserver.ubuntu.com and checks the `.asc` signature. For `Armbian_26.11.3_Oneplus-kebab_trixie_current_6.18.65_minimal.rootfs.img.xz` that signature does not verify, against either the compressed or the unpacked file, even though the sha256 matches Armbian's `.sha`. The script reports it and relies on the pinned sha256 for that version. For any other version the signature has to verify with Armbian's key (the script checks the signer's fingerprint in gpg's status output); if it does not, or if `gpg`, the `.asc` file or the key server is missing, you have to type `YES` to go on.
 
 ## Why not Armbian's own boot image
 
@@ -177,10 +188,17 @@ Kernel updates come from this repo's GitHub releases. On the phone:
 ```sh
 kebab-update --dry-run
 kebab-update               # or: kebab-update <tag>
-reboot
 ```
 
-`kebab-update` downloads the boot image and the modules of the same build, checks their sha256 and the boot image header, installs the modules under `/usr/lib/modules`, saves a copy of the current boot partition, writes the new image to the current slot (`boot_a` normally) with `dd`, reads it back and re-arms the slot with `qbootctl`. It never writes the other slot. The bootstrap runs the same script with `--from` on the files it was given.
+Before rebooting, copy the saved boot image to your computer. `kebab-update` prints its exact path and slot; on your computer:
+
+```sh
+scp root@<phone address>:/var/lib/kebab/boot-backup/<file printed by kebab-update> .
+```
+
+Then reboot the phone. If the new kernel does not come up, put the phone in fastboot mode and `fastboot flash boot_a <that file>`.
+
+`kebab-update` downloads the boot image and the modules of the same build, checks their sha256, the boot image header and every file in the modules tarball, unpacks the modules into a staging folder and swaps them into `/usr/lib/modules` (keeping the previous tree in `/var/lib/kebab/modules-backup/`, and putting it back if `depmod` fails), saves a copy of the current boot partition, writes the new image to the current slot (`boot_a` normally) with `dd`, reads it back and re-arms the slot with `qbootctl`. It never writes the other slot. The bootstrap runs the same script with `--from` on the files it was given.
 
 ## Local LLMs
 
