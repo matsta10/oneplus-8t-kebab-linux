@@ -17,7 +17,7 @@ DIR=$(cd "${1:-$HERE/..}" && pwd)
 echo "== Install the bundle to /usr/local/share/kebab"
 if [ "$HERE" != /usr/local/share/kebab ]; then
 	mkdir -p /usr/local/share/kebab
-	cp -r "$HERE"/. /usr/local/share/kebab/
+	cp -R "$HERE"/. /usr/local/share/kebab/
 fi
 ln -sf /usr/local/share/kebab/firstboot/firstboot.sh /usr/local/sbin/kebab-firstboot
 K=/usr/local/share/kebab
@@ -27,7 +27,9 @@ sh $K/firstboot/firstboot.sh --password-only
 echo "== Kernel and modules"
 sh $K/update.sh --from "$DIR"
 
-if [ "$(uname -r)" = 7.2.0-kebab-v8 ]; then
+# Running a kebab kernel whose modules are now installed: go on without a reboot.
+k=$(uname -r)
+if case $k in *kebab*) true ;; *) false ;; esac && [ -d "/usr/lib/modules/$k/kernel" ]; then
 	modprobe ath11k_pci 2>/dev/null && sleep 3 || true
 	sh $K/firstboot/firstboot.sh
 else
@@ -37,5 +39,5 @@ fi
 echo "== Boot slots"
 qbootctl -m
 qbootctl
-printf '\nReboot now? [y/N] '; read -r a
+printf '\nReboot now? [y/N] '; a=; [ -t 0 ] && read -r a || true
 case $a in y|Y|yes) systemctl reboot ;; *) echo "Reboot later with: systemctl reboot" ;; esac

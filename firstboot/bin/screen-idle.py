@@ -4,7 +4,15 @@ import os, select, sys
 IDLE = int(os.environ.get("IDLE", "120"))
 BL = "/sys/class/backlight/ae94000.dsi.0/brightness"
 ON = os.environ.get("ON", "360")
-devs = [os.open(f"/dev/input/event{n}", os.O_RDONLY | os.O_NONBLOCK) for n in (0, 1, 2, 3)]  # pwrkey, resin, volume, touch
+import glob
+devs = []
+for p in sorted(glob.glob("/dev/input/event*")):  # power key, volume keys, touch, ...
+    try:
+        devs.append(os.open(p, os.O_RDONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+if not devs:
+    sys.exit("no /dev/input/event* devices")
 def setbl(v):
     with open(BL, "w") as f: f.write(v)
 setbl(ON); on = True

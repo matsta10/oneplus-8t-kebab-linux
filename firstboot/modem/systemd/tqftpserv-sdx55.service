@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=/usr/local/bin/tqftpserv-sdx55
 Description=SDX55 remote filesystem (tqftpserv built for QRTR instance 3)
 # The PCIe SDX55 looks up QRTR instance 3; upstream tqftpserv publishes 1.
 # tqftpserv resolves /readonly/firmware/image/* next to the remoteproc firmware

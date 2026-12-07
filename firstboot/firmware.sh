@@ -25,10 +25,14 @@ else
 	echo "WARN: no qcom/sm8250/OnePlus/a650_zap.mbn (Armbian BSP); the GPU will not start"
 fi
 command -v python3 >/dev/null || { echo "WARN: python3 missing, DSP firmware skipped"; exit 0; }
-mount -o ro "/dev/disk/by-partlabel/modem$SUF" "$MNT"
+# Everything below is optional (audio/sensor DSPs): warn, never fail.
+mount -o ro "/dev/disk/by-partlabel/modem$SUF" "$MNT" ||
+	{ echo "WARN: cannot mount modem$SUF read only; DSP firmware skipped"; exit 0; }
 for fw in adsp cdsp slpi; do
 	if [ -f "$MNT/image/$fw.mdt" ]; then
-		python3 "$HERE/bin/squash.py" "$MNT/image/$fw.mdt" "$DST/$fw.mbn"
+		python3 "$HERE/bin/squash.py" "$MNT/image/$fw.mdt" "$DST/$fw.mbn.tmp" &&
+			mv "$DST/$fw.mbn.tmp" "$DST/$fw.mbn" ||
+			{ rm -f "$DST/$fw.mbn.tmp"; echo "WARN: could not rebuild $fw.mbn"; }
 	else
 		echo "WARN: $fw.mdt not found on modem$SUF"
 	fi

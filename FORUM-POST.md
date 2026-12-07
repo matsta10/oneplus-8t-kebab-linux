@@ -26,7 +26,7 @@ Honest caveat: I've built and checked every piece, and the kernel and services a
 
 **LLMs.** This is what I bought it for. llama.cpp's server on the four big cores does about 30 t/s generating with Ling-3.0-tiny (Q4_0), and about 26 t/s on the GPU. LFM2.5-8B-A1B is about 25 t/s either way. Memory bandwidth is the limit (LPDDR4X, about 29 GB/s measured), so the GPU only just catches the CPU on these mixture-of-experts models. Getting the GPU there took a stack of llama.cpp patches for Turnip on this GPU; they're in the repo with the numbers and the gotchas.
 
-**Updates.** Kernel updates come from GitHub releases: `kebab-update` on the phone checks the hashes, keeps a backup, puts the old kernel in the other slot as a fallback and writes the new one. Everything else is plain `apt`.
+**Updates.** Kernel updates come from GitHub releases: `kebab-update` on the phone checks the hashes, keeps a copy of the old boot image on the phone and writes the new one to the same slot. Everything else is plain `apt`.
 
 Most of the hard work is other people's: Anmol Verma's kebab kernel tree, jfbobier's postmarketOS bring-up (the modem especially), the OnePlus 8 Pro and 9R ports, postmarketOS and Armbian. Credits with links are in the README.
 

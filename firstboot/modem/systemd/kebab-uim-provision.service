@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=/usr/bin/qmicli
 Description=kebab: activate SDX55 primary-GW UIM provisioning session
 Documentation=see kebab-handoff-MODEM notes: automatic-provisioning NV items are absent
 After=mhi-efs-sync.service

@@ -36,19 +36,18 @@ kernel/build-bootimg.sh linux/arch/arm64/boot/Image.gz \
     linux/arch/arm64/boot/dts/qcom/sm8250-oneplus-kebab.dtb minisw.cpio.gz kebab-boot-7.2.0-kebab-v8.img
 ```
 
-`build-bootimg.sh` with the released `Image.gz` and the released ramdisk gives an image with sha256 `16a49cc555ccbb099f9b6bbfacee09a7e91dd9f243bab0f841f4fd25eaea7ed1`, the same as the release. A freshly built ramdisk has the same files but different cpio timestamps, so its image hash differs.
+The v8 release images were built this way on macOS, from the v8 `Image.gz`, the kernel-built DTB and a ramdisk from `build-minisw.sh`: sha256 `3441cb16bcc711650b9d5a099e0c598b61aae512a870591049789be8904b167f`, and `0026d2a9446604877bb3a9476989cb5107b2119d05eabe01d3cc8022d567a28c` for the no-modem one (`NOMODEM=1`). The script also reproduces the image on the test phone (`16a49cc5…`, `3cd58e22…` without the modem) byte for byte when given that phone's older ramdisk, which lacked `umount` and the `armbianEnv.txt` step. The cpio is written in a fixed order, with root ownership and fixed timestamps. Built with GNU cpio it is reproducible; with macOS's bsdtar the files are the same but inode numbers in the archive differ, and so does the image hash.
 
 Three things about the image matter on this phone:
 
 - **The stock dtbo stays.** ABL applies OnePlus's overlay from `dtbo_a`/`dtbo_b` to whatever DTB it boots. The script adds `oplus,dtsi_no = <0x4d5d>` and `oplus,pcb_range = <0 0x38>` (copied from the stock 19805 base DTB) and an `/oplus-sink` node with one disabled child per label in `sink-labels.txt`, plus a `__symbols__` table pointing each label there. The overlay then applies into a subtree nothing probes. `sink-labels.txt` is the union of the labels used by every dtbo entry of OxygenOS KB2001 13.1.0.583 and 14.0.0.1311. The recipe comes from the OnePlus 8 Pro port (derekross/omamobile#808, inumineq/omamobile-instantnoodlep).
-- **No `root=`.** `minisw-init` mounts the partition named `userdata` and switches to it. If that fails it starts a USB network gadget at 172.16.42.1 and waits, rather than rebooting. Without `root=` ABL appends `rootwait ro init=/init`, which this ramdisk ignores.
+- **No `root=`.** `minisw-init` mounts the partition named `userdata` and switches to it. Before that it blanks `abl_boot_partition_label` in the root filesystem's `/boot/armbianEnv.txt` if the file exists and the value is set, so Armbian's kernel hook never writes `boot_b`. If the mount fails it starts a USB network gadget at 172.16.42.1 (no DHCP server; it prints how to set the computer's address) and waits, rather than rebooting. Without `root=` ABL appends `rootwait ro init=/init`, which this ramdisk ignores.
 - **Header v2, page size 4096**, kernel under 48 MB.
 
 A second image with the modem PCIe link switched off (`kebab-boot-7.2.0-kebab-v8-nomodem.img`) is the same kernel with `/soc@0/pcie@1c10000` and `/soc@0/phy@1c16000` set to `disabled` in the DTB:
 
 ```sh
-fdtput -t s kebab.dtb /soc@0/pcie@1c10000 status disabled
-fdtput -t s kebab.dtb /soc@0/phy@1c16000 status disabled
+NOMODEM=1 kernel/build-bootimg.sh <Image.gz> <dtb> minisw.cpio.gz kebab-boot-7.2.0-kebab-v8-nomodem.img
 ```
 
 ## Modules

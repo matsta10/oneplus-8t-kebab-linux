@@ -2,77 +2,114 @@
 # Install Debian (Armbian's official kebab root filesystem) with the kebab-v8
 # kernel on an unlocked OnePlus 8T, from a Linux or macOS computer.
 #
-#   ./install.sh [--dry-run] [--dir DIR] [--armbian NAME|latest] [--release TAG] [--slot a|b]
+#   ./install.sh [--dry-run] [--dir DIR] [--armbian NAME|latest] [--release TAG]
 #   ./install.sh --bootstrap [--dir DIR] [--release TAG]
 #
 # Part 1 (phone in fastboot mode):
-#   downloads into DIR (default ./kebab-install, files already there are reused)
+#   downloads into DIR (default ./kebab-install; big files already there are reused)
 #     - Armbian's trixie minimal rootfs for oneplus-kebab, with its .sha and .asc
-#     - this project's release: kebab-boot image, modules, bootstrap bundle, SHA256SUMS
+#     - this project's release: boot images, modules, bootstrap bundle, SHA256SUMS
 #   checks every checksum (and Armbian's signature if gpg is installed), checks
-#   the phone, then flashes the kebab-v8 boot image to boot_a and the rootfs to
+#   the phone, then flashes the kebab boot image to boot_a and the rootfs to
 #   userdata (ERASES the phone), makes slot a active and reboots.
+#   --dry-run downloads and checks, but writes nothing to the phone.
 # Part 2 (--bootstrap, phone booted, USB cable in):
 #   copies the release files to the phone over USB (172.16.42.1) and runs
 #   kebab/bootstrap.sh there: new root password, modules, Wi-Fi, firmware, services.
 #
 # Never written: boot_b, dtbo, vbmeta, recovery, modem, persist, or anything else.
+# (--slot b --i-know-slot-b-is-untested writes boot_b instead of boot_a.)
 set -eu
 
 REPO=${KEBAB_REPO:-matsta10/oneplus-8t-kebab-linux}
 RELEASE=v8
+# sha256 of each release's SHA256SUMS, so a changed release on GitHub is caught.
+pin_release() {
+	case $1 in
+	v8) echo 21c6854901c23f08ca0d081d39a236ccc22604751bab25d19a7b58c9bf2e5483 ;;
+	esac
+}
 ARMBIAN_BASE=${ARMBIAN_BASE:-https://dl.armbian.com/oneplus-kebab/archive}
 ARMBIAN=Armbian_26.11.3_Oneplus-kebab_trixie_current_6.18.65_minimal
 # sha256 of that rootfs, checked against Armbian's .sha when this was written.
-# Armbian's .asc for it does not verify (see README, "Checks"), so this pin
-# is the independent check for the default version.
+# Armbian's .asc for it does not verify (see README, "Checks"), so this pin is
+# the independent check for the default version.
 PIN_ARMBIAN=Armbian_26.11.3_Oneplus-kebab_trixie_current_6.18.65_minimal
 PIN_SHA=936ac91c12b72fc7711642c944a183edc60d23adbc56c31bc16756e11243c5c3
 # Armbian's image signing key (Igor Pecovnik), as published on keyserver.ubuntu.com.
 ARMBIAN_FPR=DF00FAF1C577104B50BF1D0093D6889F9F0E78D5
 PHONE=172.16.42.1
 
-DRY=0 DIR=./kebab-install MODE=flash SLOT_ARG=
+die() { echo "ERROR: $*" >&2; exit 1; }
+DRY=0 DIR=./kebab-install MODE=flash SLOT=a SLOTB_OK=0
 while [ $# -gt 0 ]; do
+	case $1 in
+	--dir|--armbian|--release|--slot) [ $# -ge 2 ] || die "$1 needs a value (see --help)" ;;
+	esac
 	case $1 in
 	--dry-run) DRY=1 ;;
 	--dir) DIR=$2; shift ;;
 	--armbian) ARMBIAN=$2; shift ;;
 	--release) RELEASE=$2; shift ;;
-	--slot) SLOT_ARG=$2; shift ;;
+	--slot) SLOT=$2; shift ;;
+	--i-know-slot-b-is-untested) SLOTB_OK=1 ;;
 	--bootstrap) MODE=bootstrap ;;
-	-h|--help) sed -n 2,22p "$0"; exit 0 ;;
-	*) echo "unknown option: $1" >&2; exit 2 ;;
+	-h|--help) sed -n 2,21p "$0"; exit 0 ;;
+	*) die "unknown option: $1 (see --help)" ;;
 	esac
 	shift
 done
+case $SLOT in
+a) ;;
+b) [ $SLOTB_OK = 1 ] || die "slot b is untested with this boot image; add --i-know-slot-b-is-untested to use it anyway" ;;
+*) die "--slot must be a or b" ;;
+esac
+# Accept the archive's full file name as well as the bare image name.
+ARMBIAN=${ARMBIAN%.sha}; ARMBIAN=${ARMBIAN%.asc}; ARMBIAN=${ARMBIAN%.xz}; ARMBIAN=${ARMBIAN%.img}; ARMBIAN=${ARMBIAN%.rootfs}
 BUNDLE=kebab-bootstrap-$RELEASE.tar.gz
-GH=https://github.com/$REPO/releases/download/$RELEASE
+GH=${KEBAB_RELEASE_URL:-https://github.com/$REPO/releases/download/$RELEASE}   # override for a mirror
 
-die() { echo "ERROR: $*" >&2; exit 1; }
 step() { printf '\n[%s] %s\n' "$1" "$2"; }
 run() { if [ $DRY = 1 ]; then echo "  (dry run) $*"; else echo "  \$ $*"; "$@"; fi; }
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
-fetch() {	# fetch URL FILE: download unless already present
+u32() { od -An -tu4 -j"$2" -N4 "$1" | tr -d ' \n'; }
+get() {	# get URL FILE: always download (to FILE.part first)
+	echo "  get  $2"
+	curl -fL --retry 3 --retry-delay 2 -o "$DIR/$2.part" "$1" && mv "$DIR/$2.part" "$DIR/$2" ||
+		{ rm -f "$DIR/$2.part"; return 1; }
+}
+fetch() {	# fetch URL FILE: download unless already present, resuming a partial one
 	[ -s "$DIR/$2" ] && { echo "  have $2"; return 0; }
 	echo "  get  $2"
-	curl -fL --retry 3 -C - -o "$DIR/$2.part" "$1" && mv "$DIR/$2.part" "$DIR/$2"
+	curl -fL --retry 3 --retry-delay 2 -C - -o "$DIR/$2.part" "$1" && mv "$DIR/$2.part" "$DIR/$2"
 }
 want() { grep " \*\{0,1\}$1\$" "$DIR/SHA256SUMS" | cut -d' ' -f1; }
 check_release_file() {
 	w=$(want "$1"); [ -n "$w" ] || die "$1 is not listed in SHA256SUMS"
-	printf '  %s ... ' "$1"; [ "$(sha "$DIR/$1")" = "$w" ] || die "checksum mismatch for $1 (delete it and run again)"; echo OK
+	printf '  %s ... ' "$1"
+	[ "$(sha "$DIR/$1")" = "$w" ] || { rm -f "$DIR/$1"; die "checksum mismatch for $1 (deleted it; run again)"; }
+	echo OK
 }
 command -v curl >/dev/null || die "curl not found"
 mkdir -p "$DIR"; DIR=$(cd "$DIR" && pwd)
 
 step 1 "This project's release $RELEASE"
-fetch "$GH/SHA256SUMS" SHA256SUMS || die "cannot download $GH/SHA256SUMS"
+get "$GH/SHA256SUMS" SHA256SUMS || die "cannot download $GH/SHA256SUMS"
+pin=$(pin_release "$RELEASE")
+if [ -n "$pin" ]; then
+	[ "$(sha "$DIR/SHA256SUMS")" = "$pin" ] || die "SHA256SUMS of $RELEASE does not match the value pinned in install.sh"
+	echo "  SHA256SUMS matches the value pinned in install.sh"
+else
+	echo "  WARNING: no pinned checksum for release $RELEASE in this install.sh; trusting GitHub's copy"
+fi
 BOOT=$(sed -n 's/^[0-9a-f]\{64\} *\*\{0,1\}\(kebab-boot-[^ ]*\.img\)$/\1/p' "$DIR/SHA256SUMS" | grep -v nomodem | head -1)
-MODS=$(sed -n 's/^[0-9a-f]\{64\} *\*\{0,1\}\(modules-[^ ]*\.tgz\)$/\1/p' "$DIR/SHA256SUMS" | head -1)
-[ -n "$BOOT" ] && [ -n "$MODS" ] || die "SHA256SUMS lists no boot image or modules"
-for f in "$BOOT" "$MODS" "$BUNDLE"; do fetch "$GH/$f" "$f" || die "cannot download $f"; check_release_file "$f"; done
+[ -n "$BOOT" ] || die "SHA256SUMS lists no boot image"
+REL=${BOOT#kebab-boot-}; REL=${REL%.img}
+MODS=modules-$REL.tgz NOMODEM=kebab-boot-$REL-nomodem.img
+for f in "$BOOT" "$NOMODEM" "$MODS" "$BUNDLE"; do fetch "$GH/$f" "$f" || die "cannot download $f"; check_release_file "$f"; done
 head -c 8 "$DIR/$BOOT" | grep -q 'ANDROID!' || die "$BOOT is not an Android boot image"
+[ "$(u32 "$DIR/$BOOT" 40)" = 2 ] || die "$BOOT is not a header version 2 boot image"
+[ "$(u32 "$DIR/$BOOT" 1648)" != 0 ] || die "$BOOT has no device tree section"
 
 if [ $MODE = bootstrap ]; then
 	step 2 "Copy to the phone and run the bootstrap"
@@ -80,8 +117,6 @@ if [ $MODE = bootstrap ]; then
 	echo "  (usbgadget-rndis.service; unudhcpd gives this computer 172.16.42.2)."
 	echo "  Log in as root. On a fresh install the password is Armbian's default, 1234;"
 	echo "  the bootstrap makes you change it before it does anything else."
-	CM=/tmp/kebab-ssh-$$
-	O="-o UserKnownHostsFile=$DIR/known_hosts -o StrictHostKeyChecking=accept-new -o ControlPath=$CM"
 	R=/root/kebab-install
 	if [ $DRY = 1 ]; then
 		echo "  (dry run) ssh root@$PHONE mkdir -p $R"
@@ -89,12 +124,18 @@ if [ $MODE = bootstrap ]; then
 		echo "  (dry run) ssh -t root@$PHONE 'cd $R && sha256sum -c --ignore-missing SHA256SUMS && tar xzf $BUNDLE && sh kebab/bootstrap.sh $R'"
 		exit 0
 	fi
-	# shellcheck disable=SC2086
-	ssh $O -o ControlMaster=yes -o ControlPersist=600 -fN root@$PHONE || die "cannot reach root@$PHONE over USB"
-	trap 'ssh $O -O exit root@$PHONE 2>/dev/null' EXIT
-	ssh $O root@$PHONE "mkdir -p $R"
-	(cd "$DIR" && scp $O SHA256SUMS "$BOOT" "$MODS" "$BUNDLE" root@$PHONE:$R/)
-	ssh $O -t root@$PHONE "cd $R && sha256sum -c --ignore-missing SHA256SUMS && tar xzf $BUNDLE && sh kebab/bootstrap.sh $R"
+	# A reinstalled phone has new host keys, so start every run with an empty known_hosts.
+	KH=$(mktemp); CM=/tmp/kebab-ssh-$$
+	sshx() { ssh -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=accept-new -o ControlPath="$CM" \
+		-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$@"; }
+	scpx() { scp -o UserKnownHostsFile="$KH" -o StrictHostKeyChecking=accept-new -o ControlPath="$CM" \
+		-o ConnectTimeout=10 "$@"; }
+	sshx -o ControlMaster=yes -o ControlPersist=600 -fN root@$PHONE ||
+		die "cannot reach root@$PHONE over USB (see README, 'If it does not boot')"
+	trap 'sshx -O exit root@$PHONE 2>/dev/null; rm -f "$KH"' EXIT
+	sshx root@$PHONE "mkdir -p $R"
+	(cd "$DIR" && scpx SHA256SUMS "$BOOT" "$MODS" "$BUNDLE" root@$PHONE:$R/)
+	sshx -t root@$PHONE "cd $R && sha256sum -c --ignore-missing SHA256SUMS && tar xzf $BUNDLE && sh kebab/bootstrap.sh $R"
 	exit 0
 fi
 
@@ -134,47 +175,42 @@ bad)
 	echo "  WARNING: Armbian's .asc signature does NOT verify for this file."
 	if [ $PINNED = 1 ]; then
 		echo "  This is known for $PIN_ARMBIAN; the sha256 pin above is the check that counts."
-	else
-		[ $DRY = 1 ] || { printf '  Type YES to use it anyway: '; read -r a; [ "$a" = YES ] || die "stopped"; }
+	elif [ $DRY = 0 ]; then
+		printf '  Type YES to use it anyway: '; read -r a || a=; [ "$a" = YES ] || die "stopped"
 	fi ;;
 esac
 
 step 3 "Phone"
-command -v fastboot >/dev/null || die "fastboot not found (Android platform-tools)"
-command -v xz >/dev/null || die "xz not found"
-n=$(fastboot devices | grep -c fastboot || true)
 var() { fastboot getvar "$1" 2>&1 | sed -n "s/^$1: *//p" | head -1 | tr -d '\r'; }
-if [ "$n" = 0 ] && [ $DRY = 1 ]; then
-	echo "  no phone in fastboot; dry run continues without device checks"
-	CUR=a
+if [ $DRY = 1 ] && ! command -v fastboot >/dev/null; then
+	echo "  fastboot not installed; dry run continues without device checks"; CUR=$SLOT
 else
-	[ "$n" = 1 ] || die "expected exactly one device in fastboot mode, found $n"
-	product=$(var product); unlocked=$(var unlocked); slots=$(var slot-count)
-	bootsz=$(var partition-size:boot_a); udsz=$(var partition-size:userdata)
-	CUR=$(var current-slot); CUR=${CUR#_}
-	echo "  product=$product unlocked=$unlocked slot-count=$slots current-slot=$CUR boot_a=$bootsz"
-	[ "$product" = kona ] || die "product is '$product'; a OnePlus 8T reports 'kona'"
-	[ "$unlocked" = yes ] || die "bootloader is locked: unlock it first (see README)"
-	[ "$slots" = 2 ] || die "expected an A/B device"
-	[ "$bootsz" = 0x6000000 ] || die "boot_a is $bootsz, expected 0x6000000 (96 MiB) on the 8T"
-	[ -n "$udsz" ] || die "no userdata partition reported"
-	case $CUR in a|b) ;; *) die "could not read current-slot ($CUR)" ;; esac
+	command -v fastboot >/dev/null || die "fastboot not found (Android platform-tools)"
+	n=$(fastboot devices | grep -c fastboot || true)
+	if [ "$n" = 0 ] && [ $DRY = 1 ]; then
+		echo "  no phone in fastboot; dry run continues without device checks"; CUR=$SLOT
+	else
+		[ "$n" = 1 ] || die "expected exactly one device in fastboot mode, found $n"
+		product=$(var product); unlocked=$(var unlocked); slots=$(var slot-count)
+		bootsz=$(var "partition-size:boot_$SLOT"); udsz=$(var partition-size:userdata)
+		CUR=$(var current-slot); CUR=${CUR#_}
+		echo "  product=$product unlocked=$unlocked slot-count=$slots current-slot=$CUR boot_$SLOT=$bootsz"
+		[ "$product" = kona ] || die "product is '$product'; a OnePlus 8T reports 'kona'"
+		[ "$unlocked" = yes ] || die "bootloader is locked: unlock it first (see README)"
+		[ "$slots" = 2 ] || die "expected an A/B device"
+		[ "$bootsz" = 0x6000000 ] || die "boot_$SLOT is $bootsz, expected 0x6000000 (96 MiB) on the 8T"
+		[ -n "$udsz" ] || die "no userdata partition reported"
+		case $CUR in a|b) ;; *) die "could not read current-slot ($CUR)" ;; esac
+	fi
 fi
-SLOT=${SLOT_ARG:-a}
-case $SLOT in a|b) ;; *) die "--slot must be a or b" ;; esac
-if [ "$CUR" != "$SLOT" ] && [ -z "$SLOT_ARG" ]; then
-	cat <<EOF
-  Your phone currently runs from slot $CUR. This setup has only been tested on slot a.
-  Making a different slot active also switches to that slot's copy of the
-  bootloader firmware, which can be an older OxygenOS build. Choose explicitly:
-    ./install.sh --slot a    (the tested slot)
-    ./install.sh --slot $CUR    (stay on the current slot; untested)
-EOF
-	die "slot not chosen"
+if [ "$CUR" != "$SLOT" ]; then
+	echo "  NOTE: the phone currently runs from slot $CUR; this makes slot $SLOT active, which also"
+	echo "  switches to that slot's copy of the bootloader firmware. Only slot a has been tested."
 fi
-echo "  fastboot only reports the platform (kona), so it cannot confirm the exact model."
+echo "  This script cannot check the model: fastboot only reports the platform (kona),"
+echo "  which the OnePlus 8 and 8 Pro share. Only go on if this phone is a OnePlus 8T."
 printf '  Model number from the box or Settings > About (KB2001/KB2003/KB2005/KB2007): '
-read -r model
+read -r model || model=
 case $model in KB2001|KB2003|KB2005|KB2007) ;; *) die "this release is for the OnePlus 8T (KB200x) only" ;; esac
 
 step 4 "Plan"
@@ -184,13 +220,25 @@ cat <<EOF
   fastboot set_active $SLOT
   fastboot reboot
 EOF
-[ $DRY = 1 ] || { printf 'This erases everything on the phone and replaces Android with Linux.\nType ERASE to continue: '; read -r a; [ "$a" = ERASE ] || die "stopped, nothing was written"; }
+if [ $DRY = 0 ]; then
+	printf 'This erases everything on the %s (OnePlus 8T) and replaces Android with Linux.\nType ERASE to continue: ' "$model"
+	read -r a || a=; [ "$a" = ERASE ] || die "stopped, nothing was written"
+fi
 
 step 5 "Unpack the root filesystem"
 IMG=$DIR/${RFS%.xz}
-if [ -s "$IMG" ]; then echo "  have ${RFS%.xz}"
-elif [ $DRY = 1 ]; then echo "  (dry run) xz -dk $RFS"
-else xz -dk "$DIR/$RFS"; fi
+ext4() { [ "$(od -An -tx1 -j1080 -N2 "$1" | tr -d ' \n')" = 53ef ]; }
+if [ -s "$IMG" ] && [ -s "$IMG.ok" ] && [ "$(cat "$IMG.ok")" = "$got" ] && ext4 "$IMG"; then
+	echo "  have ${RFS%.xz} (unpacked from the checked .xz)"
+elif [ $DRY = 1 ]; then
+	echo "  (dry run) xz -dc $RFS > ${RFS%.xz}"
+else
+	command -v xz >/dev/null || die "xz not found"
+	rm -f "$IMG" "$IMG.ok"
+	xz -dc "$DIR/$RFS" > "$IMG.tmp" || { rm -f "$IMG.tmp"; die "unpacking $RFS failed"; }
+	ext4 "$IMG.tmp" || { rm -f "$IMG.tmp"; die "unpacked file is not an ext4 filesystem"; }
+	mv "$IMG.tmp" "$IMG" && echo "$got" > "$IMG.ok"
+fi
 
 step 6 "Flash"
 run fastboot flash "boot_$SLOT" "$DIR/$BOOT"

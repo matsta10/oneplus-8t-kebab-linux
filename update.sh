@@ -16,7 +16,7 @@
 # The other slot is never written. It does not reboot.
 set -eu
 REPO=${KEBAB_REPO:-matsta10/oneplus-8t-kebab-linux}
-DRY=0 FORCE=0 TAG= FROM=
+DRY=0 FORCE=0 TAG='' FROM=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--dry-run) DRY=1 ;;
@@ -30,7 +30,7 @@ done
 die() { echo "ERROR: $*" >&2; exit 1; }
 run() { if [ $DRY = 1 ]; then echo "(dry run) $*"; else echo "\$ $*"; "$@"; fi; }
 [ "$(id -u)" = 0 ] || die "run as root"
-for c in sha256sum qbootctl depmod dd blockdev; do command -v $c >/dev/null || die "$c missing"; done
+for c in sha256sum qbootctl depmod dd blockdev od; do command -v $c >/dev/null || die "$c missing"; done
 
 SUF=$(qbootctl -x | tr -d ' \n')                 # _a or _b
 case $SUF in _a|_b) ;; *) die "cannot read current slot" ;; esac
@@ -50,17 +50,24 @@ else
 	URL=https://github.com/$REPO/releases/download/$TAG
 	W=$(mktemp -d /var/tmp/kebab-update.XXXXXX); trap 'rm -rf "$W"' EXIT
 	echo "release $TAG from $REPO"
-	(cd "$W" && curl -fsSLO "$URL/SHA256SUMS") || die "no SHA256SUMS in release $TAG"
+	dl() { curl -fL --retry 3 --retry-delay 2 -o "$W/$1.part" "$URL/$1" && mv "$W/$1.part" "$W/$1" ||
+		{ rm -f "$W/$1.part"; die "cannot download $1 from release $TAG"; }; }
+	dl SHA256SUMS
 fi
 cd "$W"
 BOOT=$(sed -n 's/^[0-9a-f]\{64\} *\*\{0,1\}\(kebab-boot-[^ ]*\.img\)$/\1/p' SHA256SUMS | grep -v nomodem | head -1)
-MODS=$(sed -n 's/^[0-9a-f]\{64\} *\*\{0,1\}\(modules-[^ ]*\.tgz\)$/\1/p' SHA256SUMS | head -1)
-[ -n "$BOOT" ] && [ -n "$MODS" ] || die "SHA256SUMS lists no kebab-boot-*.img or modules-*.tgz"
-REL=${MODS#modules-}; REL=${REL%.tgz}
+[ -n "$BOOT" ] || die "SHA256SUMS lists no kebab-boot-*.img"
+# The modules must come from the same build as the boot image.
+REL=${BOOT#kebab-boot-}; REL=${REL%.img}
+MODS=modules-$REL.tgz
+grep -q " \*\{0,1\}$MODS\$" SHA256SUMS || die "SHA256SUMS lists $BOOT but not $MODS"
 echo "boot image: $BOOT   modules: $MODS   kernel release: $REL"
-[ -n "$FROM" ] || for f in "$BOOT" "$MODS"; do curl -fL# -o "$f" "$URL/$f"; done
+[ -n "$FROM" ] || for f in "$BOOT" "$MODS"; do dl "$f"; done
 grep -E " \*?($BOOT|$MODS)\$" SHA256SUMS | sha256sum -c - || die "checksum mismatch, nothing changed"
 head -c 8 "$BOOT" | grep -q 'ANDROID!' || die "$BOOT is not an Android boot image"
+u32() { od -An -tu4 -j"$2" -N4 "$1" | tr -d ' \n'; }
+[ "$(u32 "$BOOT" 40)" = 2 ] || die "$BOOT is not a header version 2 boot image"
+[ "$(u32 "$BOOT" 1648)" != 0 ] || die "$BOOT has no device tree section"
 sz=$(stat -c %s "$BOOT"); psz=$(blockdev --getsize64 "$CUR")
 [ "$sz" -le "$psz" ] || die "image ($sz) larger than boot$SUF ($psz)"
 tar tzf "$MODS" | grep -q "^lib/modules/$REL/" || die "modules tarball has no lib/modules/$REL/"

@@ -9,7 +9,7 @@ U=$A/userpatches
 mkdir -p "$U/overlay/kebab/firstboot/prebuilt" "$U/overlay/kebab/dash"
 cp "$REPO/release/userpatches/customize-image.sh" "$U/"
 cp "$MODS" "$U/overlay/"
-cp -r "$REPO/firstboot/." "$U/overlay/kebab/firstboot/"
+cp -R "$REPO/firstboot/." "$U/overlay/kebab/firstboot/"
 cp "$REPO/dash/kebab-dash-v2.sh" "$U/overlay/kebab/dash/"
 cp "$REPO/update.sh" "$U/overlay/kebab/"
 [ -n "$PRE" ] && cp "$PRE"/* "$U/overlay/kebab/firstboot/prebuilt/"

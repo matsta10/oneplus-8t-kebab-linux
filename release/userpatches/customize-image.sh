@@ -12,7 +12,7 @@ tar xzf $O/modules-*.tgz -C /usr
 for d in /usr/lib/modules/*kebab*; do depmod -a "$(basename "$d")"; done
 
 mkdir -p /usr/local/share/kebab
-cp -r $O/kebab/. /usr/local/share/kebab/
+cp -R $O/kebab/. /usr/local/share/kebab/
 ln -sf /usr/local/share/kebab/firstboot/firstboot.sh /usr/local/sbin/kebab-firstboot
 cat > /etc/profile.d/kebab-firstboot.sh <<'EOS'
 [ "$(id -u)" = 0 ] && [ ! -e /var/lib/kebab/firstboot.done ] &&

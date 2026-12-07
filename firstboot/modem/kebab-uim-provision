@@ -24,6 +24,10 @@
 #
 # PIN source: /etc/kebab-sim-pin, first line, mode 0600 root:root.
 #
+# Changed from jfbobier's original: the PIN file must be mode 600, and qmicli's
+# reply is never printed (only whether it reported success), so the PIN cannot
+# reach the journal.
+#
 # SAFETY: PIN1 allows only 3 attempts before PUK. This script verifies at most
 # once per boot, and REFUSES ENTIRELY unless retries are at the full 3. A wrong
 # stored PIN therefore costs one attempt on one boot and then stops, instead of
@@ -66,6 +70,8 @@ fi
 # ---- 2. PIN1 verification, guarded ----
 if [ ! -r "$PINFILE" ]; then
     echo "no $PINFILE - skipping PIN auto-verify (radio will stay offline)"
+elif [ "$(stat -c %a "$PINFILE")" != 600 ] || [ "$(stat -c %u "$PINFILE")" != 0 ]; then
+    echo "REFUSING: $PINFILE must be owned by root with mode 600 (chmod 600 $PINFILE)"
 elif ! echo "$S" | grep -q "PIN1 state: 'enabled-not-verified'"; then
     echo "PIN1 not awaiting verification - skipping"
 else
@@ -82,7 +88,11 @@ else
             echo "verifying PIN1 (retries=$RET, one attempt only)"
             OUT=$(timeout 30 $Q --uim-verify-pin=\
 "PIN1,$PIN,session-type=primary-gw-provisioning" 2>&1)
-            echo "$OUT" | sed -e "s/$PIN/<pin>/g" | head -4
+            case "$OUT" in
+                *successfully*) echo "PIN1 verify: success" ;;
+                *) echo "PIN1 verify: failed (qmicli output withheld; it may echo the PIN)" ;;
+            esac
+            OUT=""
             PIN=""
             unset PIN
         fi

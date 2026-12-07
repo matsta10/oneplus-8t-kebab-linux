@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=/usr/local/bin/mhi_efs_sync
 Description=SDX55 remote EFS (Sahara memory-debug) service
 # The SDX55 firmware is an RMTEFS build and expects the AP to host its
 # filesystem; Android does this with /vendor/bin/ks on MHI channel 10.

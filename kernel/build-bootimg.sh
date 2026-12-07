@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the kebab boot image (Android boot header v2) from a kernel build.
 #
-#   kernel/build-bootimg.sh <Image.gz> <sm8250-oneplus-kebab.dtb> <minisw.cpio.gz> [out.img]
+#   [NOMODEM=1] kernel/build-bootimg.sh <Image.gz> <sm8250-oneplus-kebab.dtb> <minisw.cpio.gz> [out.img]
 #
 # The DTB gets two root properties and an "overlay sink" so the phone's stock
 # dtbo (OnePlus overlays, applied by ABL) lands in a disabled subtree instead of
@@ -40,6 +40,13 @@ while read -r l; do
 	fdtput -t u "$DTB" "$SINK/$l" phandle "$ph"
 	fdtput -t s "$DTB" /__symbols__ "$l" "$SINK/$l"
 done < "$LABELS"
+
+# NOMODEM=1: same image with the SDX55's PCIe controller and PHY disabled, for
+# fastboot boot if a phone freezes with the modem link on.
+if [ "${NOMODEM:-0}" = 1 ]; then
+	fdtput -t s "$DTB" /soc@0/pcie@1c10000 status disabled
+	fdtput -t s "$DTB" /soc@0/phy@1c16000 status disabled
+fi
 
 # No root= on purpose: the minisw ramdisk finds the "userdata" partition by
 # name and switch_roots into it.

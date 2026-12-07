@@ -13,7 +13,7 @@
 #
 # Never writes to any partition. EFS write-back (mhi_efs_sync -W) is not used:
 # the sync service exports to /var/lib/mhi-efs only.
-set -u
+set -eu
 FW=/lib/firmware/sdx55m
 P=/dev/disk/by-partlabel
 SUF=$(qbootctl -x 2>/dev/null | tr -d ' \n'); SUF=${SUF:-_a}   # current slot, e.g. _a
@@ -47,35 +47,39 @@ install)
 	mkdir -p $FW
 	cp /mnt/modemfw/image/sdx55m/* $FW/ || bad "no image/sdx55m in modem$SUF"
 	rm -f $FW/efs*.bin
-	for n in 1 2 3; do dd if=$P/mdm1m9kefs$n of=$FW/efs$n.bin bs=1M status=none; done
+	for n in 1 2 3; do
+		[ -e "$P/mdm1m9kefs$n" ] || bad "no mdm1m9kefs$n partition"
+		dd if="$P/mdm1m9kefs$n" of="$FW/efs$n.bin" bs=1M status=none || bad "reading mdm1m9kefs$n failed"
+	done
 	chmod 600 $FW/*
 	ok "firmware from modem$SUF installed, nothing written to any partition"
 	;;
 start)
 	systemctl start kebab-pcie2-no-runtime-pm tqftpserv-sdx55 || bad "tqftpserv"
-	modprobe qrtr_mhi; modprobe mhi_wwan_ctrl
+	modprobe qrtr_mhi || bad "modprobe qrtr_mhi"
+	modprobe mhi_wwan_ctrl || bad "modprobe mhi_wwan_ctrl"
 	systemctl start mhi-efs-sync
 	modprobe -i mhi_pci_generic && modprobe -i mhi_sahara_modem || bad "modprobe"
 	echo "waiting up to 180 s for mission mode (NAS service on QRTR node 3)"
 	mm() { qrtr-lookup 2>/dev/null | awk '$4==3' | grep -q "Network Access Service"; }
-	for i in $(seq 180); do mm && break; sleep 1; done
+	for _ in $(seq 180); do mm && break; sleep 1; done
 	mm && ok "mission mode" || bad "no mission mode; see dmesg | grep -iE 'mhi|sahara'"
 	[ -e /dev/wwan0efs0 ] && ok "/dev/wwan0efs0" || echo "WARN: no /dev/wwan0efs0"
 	;;
 status)
 	command -v qmicli >/dev/null || bad "apt install libqmi-utils"
 	Q="qmicli -p -d qrtr://3"
-	$Q --dms-get-ids 2>&1 | mask
-	$Q --dms-get-band-capabilities 2>&1 | head -20
-	$Q --dms-get-capabilities 2>&1 | grep -E "Networks|Max"
-	$Q --uim-get-card-status 2>&1 | grep -E "Card state|Application state|PIN1 state" | mask
-	dmesg | grep -cE "ERRFATAL|SYS ERROR" | sed 's/^/modem crash lines in dmesg: /'
+	$Q --dms-get-ids 2>&1 | mask || true
+	$Q --dms-get-band-capabilities 2>&1 | head -20 || true
+	$Q --dms-get-capabilities 2>&1 | grep -E "Networks|Max" || true
+	$Q --uim-get-card-status 2>&1 | grep -E "Card state|Application state|PIN1 state" | mask || true
+	echo "modem crash lines in dmesg: $(dmesg | grep -cE 'ERRFATAL|SYS ERROR' || true)"
 	;;
 stop)
-	systemctl stop mhi-efs-sync tqftpserv-sdx55
-	modprobe -r mhi_sahara_modem mhi_wwan_ctrl qrtr_mhi mhi_net 2>/dev/null
-	[ -e /sys/bus/pci/devices/0002:01:00.0/remove ] && echo 1 > /sys/bus/pci/devices/0002:01:00.0/remove
-	modprobe -r mhi_pci_generic 2>/dev/null
+	systemctl stop mhi-efs-sync tqftpserv-sdx55 || true
+	modprobe -r mhi_sahara_modem mhi_wwan_ctrl qrtr_mhi mhi_net 2>/dev/null || true
+	if [ -e /sys/bus/pci/devices/0002:01:00.0/remove ]; then echo 1 > /sys/bus/pci/devices/0002:01:00.0/remove; fi
+	modprobe -r mhi_pci_generic 2>/dev/null || true
 	ok "stopped (a reboot fully resets the link)"
 	;;
 enable)
@@ -85,7 +89,7 @@ enable)
 	ok "modem starts at next boot. Undo: kebab-modem disable"
 	;;
 disable)
-	systemctl disable kebab-pcie2-no-runtime-pm tqftpserv-sdx55 mhi-efs-sync kebab-uim-provision 2>/dev/null
+	systemctl disable kebab-pcie2-no-runtime-pm tqftpserv-sdx55 mhi-efs-sync kebab-uim-provision 2>/dev/null || true
 	cp /usr/local/share/kebab/modem/sdx55-killswitch.conf $KS
 	ok "back to manual start"
 	;;

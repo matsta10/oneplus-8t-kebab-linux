@@ -30,6 +30,14 @@ Quality check, perplexity on GPL-3 text at context 256 (10 chunks; Qwen 3 chunks
 
 `llama-server.service` serves Ling-3.0-tiny on the CPU at port 8080. `llama-gpu.service` serves the same model on the GPU at port 8081 and is installed but not enabled. There is not enough RAM for both, so the GPU unit stops the CPU one. The dashboard on the screen reads `/metrics` and `/slots` from whichever is running.
 
+Both listen on 127.0.0.1 only, since llama-server has no authentication. To reach them from your network (Open WebUI on another machine, say), add one line and restart:
+
+```sh
+echo LLAMA_HOST=0.0.0.0 > /etc/default/llama-server && systemctl restart llama-server
+```
+
+Anyone on that network can then use the server.
+
 Both units expect:
 
 - the CPU build in `/opt/llama/cpu/` (`llama-server` and its shared libraries);

@@ -15,6 +15,28 @@ D=/dev/${P##*/}
 say "userdata = $D"
 if mount -t ext4 $D /root; then
   say "mounted, switching root"
+  # Armbian's kernel hook (zz-update-abl-kernel) writes Armbian's own kernel to
+  # the partition named by abl_boot_partition_label on every kernel package
+  # upgrade. That kernel does not boot on this phone, so blank the value before
+  # systemd or apt can run. Only that one line changes; nothing happens if the
+  # file is missing or the value is already empty.
+  E=/root/boot/armbianEnv.txt
+  if [ -f $E ]; then
+    hit=0; bs=0
+    while read -r l || [ -n "$l" ]; do
+      case "$l" in abl_boot_partition_label=?*) hit=1 ;; esac
+      case "$l" in *\\*) bs=1 ;; esac
+    done < $E
+    # echo may mangle backslashes, so leave such a file alone.
+    if [ $hit = 1 ] && [ $bs = 0 ]; then
+      : > /envtmp
+      while read -r l || [ -n "$l" ]; do
+        case "$l" in abl_boot_partition_label=*) l=abl_boot_partition_label= ;; esac
+        echo "$l" >> /envtmp
+      done < $E
+      cat /envtmp > $E && say "blanked abl_boot_partition_label in /boot/armbianEnv.txt"
+    fi
+  fi
   ls /root/sbin/init > /dev/tty0 2>&1
   umount /sys; umount /proc
   mount -t devtmpfs devtmpfs /root/dev 2>/dev/null
@@ -29,4 +51,9 @@ echo ncm > $G/configs/c.1/strings/0x409/configuration
 ln -s $G/functions/ncm.usb0 $G/configs/c.1/
 ls /sys/class/udc > $G/UDC
 ipconfig ip=172.16.42.1::0.0.0.0:255.255.255.0::usb0:none
+# No DHCP server in this ramdisk: tell the user how to reach the phone.
+say "phone is 172.16.42.1 on the USB network; give the computer an address by hand:"
+say "  Linux: sudo ip addr add 172.16.42.2/24 dev <usb interface>"
+say "  macOS: sudo ifconfig <usb interface> 172.16.42.2 netmask 255.255.255.0"
+say "to reinstall: hold volume up + volume down + power for fastboot, run install.sh"
 while true; do sleep 3600; done
